@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+echo "[trolley pre-push] Running deterministic precheck, typecheck, and tests..."
+npm run precheck
+npm run typecheck
+npm test
