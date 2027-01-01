@@ -219,29 +219,30 @@ export class PaymentGate {
     attemptId: AttemptId;
     resolveHandoff: (attempt: PaymentAttempt) => Promise<ResumeHandoffResult>;
   }): Promise<GatedPaymentResult> {
-    const attempt = await this.ledger.getPaymentAttempt(params.attemptId);
-    if (!attempt) {
-      return {
-        ok: false,
-        failureCode: "approval_invalid",
-        reason: `PaymentAttempt ${params.attemptId} not found.`,
-      };
-    }
-    if (attempt.status !== "waiting_for_shopper") {
+    const claimed = await this.ledger.claimWaitingAttempt(params.attemptId);
+    if (!claimed) {
+      const existing = await this.ledger.getPaymentAttempt(params.attemptId);
+      if (!existing) {
+        return {
+          ok: false,
+          failureCode: "approval_invalid",
+          reason: `PaymentAttempt ${params.attemptId} not found.`,
+        };
+      }
       return {
         ok: false,
         failureCode: "duplicate_payment",
-        reason: `Cannot resume attempt ${attempt.id}: current status is '${attempt.status}', expected 'waiting_for_shopper'.`,
-        attempt,
+        reason: `Cannot resume attempt ${existing.id}: current status is '${existing.status}', expected 'waiting_for_shopper'.`,
+        attempt: existing,
       };
     }
 
     try {
-      const outcome = await params.resolveHandoff(attempt);
-      return await this.finalizeOutcome(attempt.id, outcome);
+      const outcome = await params.resolveHandoff(claimed);
+      return await this.finalizeOutcome(claimed.id, outcome);
     } catch (err: unknown) {
       const safeMessage = redactPaymentSecrets(err instanceof Error ? err.message : String(err));
-      const finalized = await this.ledger.updatePaymentAttempt(attempt.id, {
+      const finalized = await this.ledger.updatePaymentAttempt(claimed.id, {
         status: "ambiguous",
         failureCode: "ambiguous_payment",
         errorMessage: `Unexpected error while resuming handoff: ${safeMessage}`,

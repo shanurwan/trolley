@@ -42,6 +42,12 @@ export interface LedgerStore {
    */
   acquirePaymentAttempt(attempt: PaymentAttempt): Promise<void>;
 
+  /**
+   * Atomically claims an attempt in 'waiting_for_shopper' by transitioning it to 'pending'.
+   * Guarantees strictly ONE concurrent resumeHandoff() caller can win the claim.
+   */
+  claimWaitingAttempt(id: AttemptId): Promise<PaymentAttempt | undefined>;
+
   getPaymentAttempt(id: AttemptId): Promise<PaymentAttempt | undefined>;
   updatePaymentAttempt(id: AttemptId, update: UpdateAttemptInput): Promise<PaymentAttempt>;
   listPaymentAttempts(quoteId: QuoteId): Promise<readonly PaymentAttempt[]>;

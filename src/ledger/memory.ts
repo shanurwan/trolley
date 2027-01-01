@@ -38,6 +38,20 @@ export class InMemoryLedgerStore implements LedgerStore {
     this.attempts.set(attempt.id, attempt);
   }
 
+  async claimWaitingAttempt(id: AttemptId): Promise<PaymentAttempt | undefined> {
+    const current = this.attempts.get(id);
+    if (!current || current.status !== "waiting_for_shopper") {
+      return undefined;
+    }
+    const claimed: PaymentAttempt = {
+      ...current,
+      status: "pending",
+      updatedAt: new Date(),
+    };
+    this.attempts.set(id, claimed);
+    return claimed;
+  }
+
   async getPaymentAttempt(id: AttemptId): Promise<PaymentAttempt | undefined> {
     return this.attempts.get(id);
   }
@@ -46,6 +60,9 @@ export class InMemoryLedgerStore implements LedgerStore {
     const current = this.attempts.get(id);
     if (!current) {
       throw new Error(`PaymentAttempt not found: ${id}`);
+    }
+    if (current.status === "succeeded") {
+      throw new Error(`Refusing to overwrite terminal 'succeeded' PaymentAttempt ${id}.`);
     }
 
     const updated: PaymentAttempt = {
