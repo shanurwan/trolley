@@ -12,3 +12,8 @@ export * from "./payment/gate.js";
 export * from "./watchers/price-watcher.js";
 export * from "./agents/mastra-workflow.js";
 export * from "./agents/sdk-explorer.js";
+export * from "./browser/ax-snapshot.js";
+export * from "./browser/challenge.js";
+export * from "./browser/recipe-cache.js";
+export * from "./browser/stores.js";
+export * from "./browser/quote-engine.js";

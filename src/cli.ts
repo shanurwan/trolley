@@ -1,21 +1,127 @@
 #!/usr/bin/env node
-import { runGuards } from "./guards/runner.js";
-import { createTrolleyMcpServer } from "./mcp/server.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { RealWebQuoteEngine } from "./browser/quote-engine.js";
+import { FileRecipeCache } from "./browser/recipe-cache.js";
+import { BENCHMARK_STORES } from "./browser/stores.js";
+import { runGuards } from "./guards/runner.js";
+import { InMemoryLedgerStore } from "./ledger/memory.js";
+import { createTrolleyMcpServer } from "./mcp/server.js";
+import { proxyPoolFromEnv, ProxyRouter, type ProxyTier } from "./proxy/router.js";
 import { BasketSnapshotSchema } from "./types/checkout.js";
-import { cents, dollarsToCents, watchId } from "./types/money.js";
+import { cents, dollarsToCents, formatCents, tenantId, watchId } from "./types/money.js";
 import { evaluatePriceObservation } from "./watchers/price-watcher.js";
 
 const [, , command, ...rest] = process.argv;
+
+function readFlag(args: readonly string[], name: string): string | undefined {
+  const idx = args.indexOf(name);
+  if (idx === -1) return undefined;
+  return args[idx + 1];
+}
 
 async function main() {
   if (!command || command === "--help" || command === "-h") {
     console.log(`trolley — open-source personal shopping agent
 
 Commands:
+  trolley quote <url> [--country US] [--max 100] [--variant "..."] [--tier direct|isp|residential]
+                          Navigate a real store (strictly quote-only), run guards, and print landed total
+  trolley gym [--live] [--tier direct|isp|residential]
+                          Run the 5-store worldwide quote benchmark corpus (quote-only)
   trolley guards --demo   Run built-in checkout guards on a sneaky subscription + fee trap
   trolley watch  --demo   Compare a fake "20% off + shipping jump" promo vs a real landed drop
   trolley mcp             Start Trolley MCP server over stdio`);
+    return;
+  }
+
+  if (command === "quote") {
+    const url = rest.find((a) => !a.startsWith("--"));
+    if (!url) {
+      console.error("Usage: trolley quote <productUrl> [--country US] [--max 100]");
+      process.exitCode = 1;
+      return;
+    }
+
+    const country = readFlag(rest, "--country") ?? "US";
+    const maxRaw = readFlag(rest, "--max");
+    const variantHint = readFlag(rest, "--variant");
+    const tier = readFlag(rest, "--tier") as ProxyTier | undefined;
+
+    const ledger = new InMemoryLedgerStore();
+    const proxyRouter = new ProxyRouter(proxyPoolFromEnv());
+    const recipes = new FileRecipeCache(".trolley/recipes.json");
+    const engine = new RealWebQuoteEngine({ ledger, proxyRouter, recipes });
+
+    const result = await engine.runQuote({
+      tenantId: tenantId("cli_user"),
+      productUrl: url,
+      shippingCountryCode: country,
+      ...(variantHint ? { variantHint } : {}),
+      ...(maxRaw ? { maxTotalCents: dollarsToCents(Number(maxRaw)) } : {}),
+      ...(tier ? { proxyTier: tier } : {}),
+    });
+
+    console.log(JSON.stringify(result, null, 2));
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (command === "gym") {
+    if (!rest.includes("--live")) {
+      console.log(
+        JSON.stringify(
+          {
+            note: "Pass --live to execute real Playwright quote-only runs across the 5-store corpus.",
+            stores: BENCHMARK_STORES,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
+    const tier = readFlag(rest, "--tier") as ProxyTier | undefined;
+    const ledger = new InMemoryLedgerStore();
+    const proxyRouter = new ProxyRouter(proxyPoolFromEnv());
+    const recipes = new FileRecipeCache(".trolley/recipes.json");
+    const engine = new RealWebQuoteEngine({ ledger, proxyRouter, recipes });
+
+    const rows = [];
+    for (const store of BENCHMARK_STORES) {
+      const res = await engine.runQuote({
+        tenantId: tenantId("gym"),
+        productUrl: store.url,
+        shippingCountryCode: store.shippingCountry,
+        ...(tier ? { proxyTier: tier } : {}),
+      });
+
+      rows.push({
+        store: store.id,
+        domain: store.domain,
+        platform: store.platform,
+        ok: res.ok,
+        ...(res.ok
+          ? {
+              quoteStage: res.quoteStage,
+              total: formatCents(res.quote.basket.totalCents, res.quote.basket.currency),
+              guardsPassed: res.quote.guardReport.passed,
+              guardBlocks: res.quote.guardReport.blockedBy.map((b) => b.guardId),
+            }
+          : {
+              failureCode: res.failureCode,
+              reason: res.reason,
+            }),
+        obstaclesHandled: res.obstaclesHandled,
+        blockedPaymentRequests: res.blockedPaymentRequests,
+        durationMs: res.telemetry.durationMs,
+        proxyTier: res.telemetry.proxyTier,
+        kbTransferred: Math.round((res.telemetry.proxyBytesIn + res.telemetry.proxyBytesOut) / 1024),
+        proxyCostUsd: res.telemetry.proxyCostUsd,
+      });
+    }
+
+    console.log(JSON.stringify({ runAt: new Date().toISOString(), results: rows }, null, 2));
     return;
   }
 

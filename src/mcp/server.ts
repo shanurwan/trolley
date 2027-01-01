@@ -1,19 +1,48 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { RealWebQuoteEngine } from "../browser/quote-engine.js";
 import { runGuards } from "../guards/runner.js";
 import { InMemoryLedgerStore } from "../ledger/memory.js";
+import { proxyPoolFromEnv, ProxyRouter } from "../proxy/router.js";
 import { BasketSnapshotSchema } from "../types/checkout.js";
-import { cents, quoteId, watchId } from "../types/money.js";
+import { cents, dollarsToCents, quoteId, tenantId, watchId } from "../types/money.js";
 import { evaluatePriceObservation } from "../watchers/price-watcher.js";
 
 export function createTrolleyMcpServer() {
   const ledger = new InMemoryLedgerStore();
+  const proxyRouter = new ProxyRouter(proxyPoolFromEnv());
+  const quoteEngine = new RealWebQuoteEngine({ ledger, proxyRouter });
 
   const server = new McpServer({
     name: "trolley",
     version: "0.1.0",
   });
+
+  server.tool(
+    "trolley_quote",
+    "Open a real product URL in Playwright (strictly quote-only, never pays), dismiss popups, read landed checkout breakdown, and run all deterministic safety guards.",
+    {
+      productUrl: z.string().url(),
+      shippingCountryCode: z.string().length(2).default("US"),
+      variantHint: z.string().optional(),
+      maxTotalDollars: z.number().positive().optional(),
+      proxyTier: z.enum(["direct", "isp", "residential"]).optional(),
+    },
+    async (args) => {
+      const result = await quoteEngine.runQuote({
+        tenantId: tenantId("mcp_local"),
+        productUrl: args.productUrl,
+        shippingCountryCode: args.shippingCountryCode,
+        ...(args.variantHint ? { variantHint: args.variantHint } : {}),
+        ...(args.maxTotalDollars !== undefined ? { maxTotalCents: dollarsToCents(args.maxTotalDollars) } : {}),
+        ...(args.proxyTier ? { proxyTier: args.proxyTier } : {}),
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      };
+    },
+  );
 
   server.tool(
     "trolley_check_guards",
