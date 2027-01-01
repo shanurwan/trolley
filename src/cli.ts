@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { createAnthropicExplorer } from "./agents/sdk-explorer.js";
 import { RealWebQuoteEngine } from "./browser/quote-engine.js";
 import { FileRecipeCache } from "./browser/recipe-cache.js";
 import { BENCHMARK_STORES } from "./browser/stores.js";
@@ -90,7 +91,13 @@ Commands:
     const ledger = new InMemoryLedgerStore();
     const proxyRouter = new ProxyRouter(proxyPoolFromEnv());
     const recipes = new FileRecipeCache(".trolley/recipes.json");
-    const engine = new RealWebQuoteEngine({ ledger, proxyRouter, recipes });
+    const explorer = process.env.ANTHROPIC_API_KEY ? createAnthropicExplorer() : undefined;
+    const engine = new RealWebQuoteEngine({
+      ledger,
+      proxyRouter,
+      recipes,
+      ...(explorer ? { explorer } : {}),
+    });
 
     const result = await engine.runQuote({
       tenantId: tenantId("cli_user"),
@@ -126,7 +133,13 @@ Commands:
     const ledger = new InMemoryLedgerStore();
     const proxyRouter = new ProxyRouter(proxyPoolFromEnv());
     const recipes = new FileRecipeCache(".trolley/recipes.json");
-    const engine = new RealWebQuoteEngine({ ledger, proxyRouter, recipes });
+    const explorer = process.env.ANTHROPIC_API_KEY ? createAnthropicExplorer() : undefined;
+    const engine = new RealWebQuoteEngine({
+      ledger,
+      proxyRouter,
+      recipes,
+      ...(explorer ? { explorer } : {}),
+    });
 
     const rows = [];
     for (const store of BENCHMARK_STORES) {
