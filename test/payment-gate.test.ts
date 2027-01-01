@@ -3,11 +3,13 @@ import test from "node:test";
 import { assertExplorerLeastPrivilege, EXPLORER_ALLOWED_TOOLS } from "../src/agents/sdk-explorer.js";
 import { runGuards } from "../src/guards/runner.js";
 import { InMemoryLedgerStore } from "../src/ledger/memory.js";
+import { PostgresLedgerStore, type PostgresClientLike, type PostgresPoolLike } from "../src/ledger/postgres.js";
+import { DuplicatePaymentError } from "../src/ledger/store.js";
 import { PaymentGate } from "../src/payment/gate.js";
 import { redactPaymentSecrets, type PaymentExecutionResult, type PaymentProvider } from "../src/payment/provider.js";
 import { ProxyRouter } from "../src/proxy/router.js";
-import { BasketSnapshotSchema, computeBasketHash, type Approval, type Quote } from "../src/types/checkout.js";
-import { approvalId, cents, purchaseId, quoteId, sessionId, tenantId, type PurchaseId } from "../src/types/money.js";
+import { BasketSnapshotSchema, canonicalizeProductUrl, computeBasketHash, type Approval, type Quote } from "../src/types/checkout.js";
+import { approvalId, attemptId, cents, purchaseId, quoteId, sessionId, tenantId, type PurchaseId } from "../src/types/money.js";
 
 function makeBasket(totalCents = 5400) {
   return BasketSnapshotSchema.parse({
@@ -35,7 +37,7 @@ function makeBasket(totalCents = 5400) {
 
 async function seedQuoteAndApproval(
   ledger: InMemoryLedgerStore,
-  opts?: { expiresOffsetMs?: number; revoked?: boolean; qid?: string; aid?: string; pid?: PurchaseId },
+  opts?: { expiresOffsetMs?: number; revoked?: boolean; qid?: string; aid?: string; pid?: PurchaseId; productUrl?: string },
 ) {
   const basket = makeBasket(5400);
   const now = new Date();
@@ -49,7 +51,7 @@ async function seedQuoteAndApproval(
     id: qid,
     purchaseId: pid,
     tenantId: tid,
-    productUrl: "https://roast.example/products/grinder",
+    productUrl: opts?.productUrl ?? "https://roast.example/products/grinder",
     basket,
     basketHash: hash,
     guardReport: runGuards({ basket, maxTotalCents: cents(5400) }),
@@ -339,4 +341,172 @@ test("two concurrent resumeHandoff calls cannot overwrite succeeded with a slowe
   assert.equal(retry.ok, false);
   assert.equal(retry.failureCode, "duplicate_payment");
   assert.equal(providerCalls, 1);
+});
+
+test("canonicalizeProductUrl strips tracking params while preserving variant query params", () => {
+  assert.equal(
+    canonicalizeProductUrl("https://ROAST.example/products/grinder/?utm_source=x&fbclid=123#reviews"),
+    "https://roast.example/products/grinder",
+  );
+  assert.equal(
+    canonicalizeProductUrl("https://roast.example/products/grinder?variant=42&utm_campaign=sale"),
+    "https://roast.example/products/grinder?variant=42",
+  );
+});
+
+test("concurrent AND sequential payments for the same product with DIFFERENT purchaseIds and utm_source are atomically blocked (Issue #2)", async () => {
+  // 10 concurrent pairs with different purchaseIds & tracking params -> strictly 1 provider call each pair!
+  for (let i = 0; i < 10; i++) {
+    const ledger = new InMemoryLedgerStore();
+    const q1 = await seedQuoteAndApproval(ledger, {
+      qid: `qt_a_${i}`,
+      aid: `app_a_${i}`,
+      pid: purchaseId(`pur_a_${i}`),
+      productUrl: "https://roast.example/products/grinder",
+    });
+    const q2 = await seedQuoteAndApproval(ledger, {
+      qid: `qt_b_${i}`,
+      aid: `app_b_${i}`,
+      pid: purchaseId(`pur_b_${i}`),
+      productUrl: "https://roast.example/products/grinder?utm_source=email&fbclid=xyz",
+    });
+
+    let calls = 0;
+    const provider: PaymentProvider = {
+      name: "concurrent-ambiguous",
+      async execute() {
+        calls++;
+        await new Promise((r) => setTimeout(r, 15));
+        return { outcome: "ambiguous", reason: "Lost reply" };
+      },
+    };
+
+    const gate = new PaymentGate({ ledger, provider });
+    const [r1, r2] = await Promise.all([
+      gate.execute({ quoteId: q1.qid, approvalId: q1.aid, liveBasket: q1.basket }),
+      gate.execute({ quoteId: q2.qid, approvalId: q2.aid, liveBasket: q2.basket }),
+    ]);
+
+    assert.equal(calls, 1, `Pair ${i}: expected strictly 1 provider call, got ${calls}`);
+    assert.equal([r1, r2].filter((r) => !r.ok && r.failureCode === "duplicate_payment").length, 1);
+
+    // Sequential follow-up with a 3rd purchaseId & utm_medium also blocked while ambiguous!
+    const q3 = await seedQuoteAndApproval(ledger, {
+      qid: `qt_c_${i}`,
+      aid: `app_c_${i}`,
+      pid: purchaseId(`pur_c_${i}`),
+      productUrl: "https://roast.example/products/grinder/?utm_medium=sms",
+    });
+    const r3 = await gate.execute({ quoteId: q3.qid, approvalId: q3.aid, liveBasket: q3.basket });
+    assert.equal(r3.ok, false);
+    assert.equal(r3.failureCode, "duplicate_payment");
+    assert.equal(calls, 1);
+  }
+});
+
+test("PostgresLedgerStore 23505 retries > pool size reuse held client and never deadlock the pool (PR #23 review)", async () => {
+  const MAX_POOL = 3;
+  let checkedOut = 0;
+  const waiters: Array<() => void> = [];
+
+  const acquireSlot = async (): Promise<void> => {
+    while (checkedOut >= MAX_POOL) {
+      await new Promise<void>((resolve) => waiters.push(resolve));
+    }
+    checkedOut++;
+  };
+
+  const releaseSlot = (): void => {
+    checkedOut--;
+    const next = waiters.shift();
+    if (next) next();
+  };
+
+  const existingRow: Record<string, unknown> = {
+    id: "att_existing_paid",
+    purchase_id: "pur_pool_deadlock",
+    tenant_id: "user_1",
+    quote_id: "qt_1",
+    approval_id: "app_1",
+    product_key: "https://roast.example/products/grinder",
+    status: "succeeded",
+    provider: "stripe",
+    amount_cents: 5400,
+    currency: "USD",
+    merchant_order_id: "ord_paid_1",
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+
+  const boundedPool: PostgresPoolLike = {
+    async connect(): Promise<PostgresClientLike> {
+      await acquireSlot();
+      let released = false;
+      return {
+        async query(sql: string) {
+          // Simulate async DB round-trip so all MAX_POOL connections are concurrently held.
+          await new Promise((r) => setTimeout(r, 5));
+          if (sql.includes("INSERT INTO payment_attempts")) {
+            const dupErr = Object.assign(new Error("duplicate key value violates unique constraint"), {
+              code: "23505",
+            });
+            throw dupErr;
+          }
+          if (sql.includes("WHERE purchase_id = $1")) {
+            return { rows: [existingRow] };
+          }
+          return { rows: [] };
+        },
+        release() {
+          if (!released) {
+            released = true;
+            releaseSlot();
+          }
+        },
+      };
+    },
+    async query(sql: string) {
+      // Calling pool.query while all MAX_POOL clients are held would deadlock on a real pg.Pool!
+      await acquireSlot();
+      try {
+        if (sql.includes("WHERE purchase_id = $1")) {
+          return { rows: [existingRow] };
+        }
+        return { rows: [] };
+      } finally {
+        releaseSlot();
+      }
+    },
+    async end() {},
+  };
+
+  const ledger = new PostgresLedgerStore(boundedPool);
+  const now = new Date();
+  const results = await Promise.all(
+    Array.from({ length: 29 }, (_, idx) =>
+      ledger
+        .acquirePaymentAttempt({
+          id: attemptId(`att_retry_${idx}`),
+          purchaseId: purchaseId("pur_pool_deadlock"),
+          tenantId: tenantId("user_1"),
+          quoteId: quoteId("qt_1"),
+          approvalId: approvalId("app_1"),
+          productKey: "https://roast.example/products/grinder",
+          status: "pending",
+          provider: "stripe",
+          amountCents: cents(5400),
+          currency: "USD",
+          createdAt: now,
+          updatedAt: now,
+        })
+        .then(
+          () => "unexpected_ok",
+          (err) => (err instanceof DuplicatePaymentError ? err.existingAttempt.status : String(err)),
+        ),
+    ),
+  );
+
+  assert.equal(results.length, 29);
+  assert.ok(results.every((r) => r === "succeeded"), `Expected 29 DuplicatePaymentErrors, got: ${results.join(",")}`);
+  assert.equal(checkedOut, 0);
 });

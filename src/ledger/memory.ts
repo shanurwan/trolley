@@ -3,6 +3,7 @@ import type { ApprovalId, AttemptId, PurchaseId, QuoteId } from "../types/money.
 import { DuplicatePaymentError, type LedgerStore, type UpdateAttemptInput } from "./store.js";
 
 const BLOCKING_STATUSES = new Set(["pending", "waiting_for_shopper", "succeeded", "ambiguous"]);
+const UNRESOLVED_PRODUCT_STATUSES = new Set(["pending", "waiting_for_shopper", "ambiguous"]);
 
 /**
  * Zero-dependency local transactional ledger enforcing the exact same
@@ -30,8 +31,17 @@ export class InMemoryLedgerStore implements LedgerStore {
   }
 
   async acquirePaymentAttempt(attempt: PaymentAttempt): Promise<void> {
+    // Atomic single-turn check: blocks duplicate purchaseId AND concurrent/unresolved same tenant+productKey.
     for (const existing of this.attempts.values()) {
       if (existing.purchaseId === attempt.purchaseId && BLOCKING_STATUSES.has(existing.status)) {
+        throw new DuplicatePaymentError(attempt.purchaseId, existing);
+      }
+      if (
+        attempt.productKey &&
+        existing.productKey === attempt.productKey &&
+        existing.tenantId === attempt.tenantId &&
+        UNRESOLVED_PRODUCT_STATUSES.has(existing.status)
+      ) {
         throw new DuplicatePaymentError(attempt.purchaseId, existing);
       }
     }

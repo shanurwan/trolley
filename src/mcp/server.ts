@@ -7,7 +7,7 @@ import { runGuards } from "../guards/runner.js";
 import { InMemoryLedgerStore } from "../ledger/memory.js";
 import { proxyPoolFromEnv, ProxyRouter } from "../proxy/router.js";
 import { BasketSnapshotSchema } from "../types/checkout.js";
-import { cents, dollarsToCents, quoteId, tenantId, watchId } from "../types/money.js";
+import { cents, dollarsToCents, purchaseId, quoteId, tenantId, watchId } from "../types/money.js";
 import { evaluatePriceObservation } from "../watchers/price-watcher.js";
 
 const MAX_CONCURRENT_QUOTES = 2;
@@ -29,6 +29,7 @@ export function createTrolleyMcpServer() {
     {
       productUrl: z.string().url(),
       shippingCountryCode: z.string().length(2).default("US"),
+      purchaseId: z.string().min(1).optional(),
       variantHint: z.string().optional(),
       maxTotalDollars: z.number().positive().optional(),
       proxyTier: z.enum(["direct", "isp", "residential"]).optional(),
@@ -56,6 +57,7 @@ export function createTrolleyMcpServer() {
           productUrl: args.productUrl,
           shippingCountryCode: args.shippingCountryCode,
           allowPrivateNetwork: false,
+          ...(args.purchaseId ? { purchaseId: purchaseId(args.purchaseId) } : {}),
           ...(args.variantHint ? { variantHint: args.variantHint } : {}),
           ...(args.maxTotalDollars !== undefined ? { maxTotalCents: dollarsToCents(args.maxTotalDollars) } : {}),
           ...(args.proxyTier ? { proxyTier: args.proxyTier } : {}),

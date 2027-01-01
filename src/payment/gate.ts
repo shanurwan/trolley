@@ -4,6 +4,7 @@ import type { CheckoutGuard } from "../guards/types.js";
 import { DuplicatePaymentError, type LedgerStore } from "../ledger/store.js";
 import type { ProxyRouter } from "../proxy/router.js";
 import {
+  canonicalizeProductUrl,
   computeBasketHash,
   type Approval,
   type BasketSnapshot,
@@ -147,6 +148,7 @@ export class PaymentGate {
       tenantId: quote.tenantId,
       quoteId: quote.id,
       approvalId: approval.id,
+      productKey: canonicalizeProductUrl(quote.productUrl),
       status: "pending",
       provider: this.provider.name,
       amountCents: input.liveBasket.totalCents,

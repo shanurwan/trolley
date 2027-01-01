@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS payment_attempts (
   tenant_id          TEXT NOT NULL,
   quote_id           TEXT NOT NULL REFERENCES quotes(id),
   approval_id        TEXT NOT NULL REFERENCES approvals(id),
+  product_key        TEXT,
   status             TEXT NOT NULL CHECK (status IN ('pending', 'waiting_for_shopper', 'succeeded', 'failed_safe', 'ambiguous', 'blocked')),
   provider           TEXT NOT NULL,
   amount_cents       INTEGER NOT NULL CHECK (amount_cents >= 0),

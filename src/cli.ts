@@ -10,12 +10,12 @@ import { createTrolleyMcpServer } from "./mcp/server.js";
 import { formatProxyBenchmarkMarkdown, runProxyTierBenchmark } from "./proxy/benchmark.js";
 import { proxyPoolFromEnv, ProxyRouter, type ProxyTier } from "./proxy/router.js";
 import { BasketSnapshotSchema } from "./types/checkout.js";
-import { cents, dollarsToCents, formatCents, tenantId, watchId } from "./types/money.js";
+import { cents, dollarsToCents, formatCents, purchaseId, tenantId, watchId } from "./types/money.js";
 import { evaluatePriceObservation } from "./watchers/price-watcher.js";
 
 const [, , command, ...rest] = process.argv;
 const VALID_TIERS = new Set<ProxyTier>(["direct", "isp", "residential"]);
-const VALUE_FLAGS = new Set(["--country", "--max", "--variant", "--tier", "--tiers"]);
+const VALUE_FLAGS = new Set(["--country", "--max", "--variant", "--tier", "--tiers", "--purchase-id"]);
 
 function parseArgs(args: readonly string[]): {
   positional: string[];
@@ -56,7 +56,7 @@ async function main() {
     console.log(`trolley — open-source personal shopping agent
 
 Commands:
-  trolley quote <url> [--country US] [--max 100] [--variant "..."] [--tier direct|isp|residential]
+  trolley quote <url> [--country US] [--max 100] [--variant "..."] [--purchase-id "..."] [--tier direct|isp|residential]
                           Navigate a real store (strictly quote-only), run guards, and print landed total
   trolley gym [--live] [--tier direct|isp|residential]
                           Run the 5-store worldwide quote benchmark corpus (quote-only)
@@ -89,6 +89,8 @@ Commands:
       maxTotalCents = dollarsToCents(parsed);
     }
     const variantHint = typeof flags.get("--variant") === "string" ? (flags.get("--variant") as string) : undefined;
+    const rawPurchaseId =
+      typeof flags.get("--purchase-id") === "string" ? (flags.get("--purchase-id") as string) : undefined;
     const tier = parseTier(flags.get("--tier"));
 
     const ledger = new InMemoryLedgerStore();
@@ -107,6 +109,7 @@ Commands:
       productUrl: url,
       shippingCountryCode: country,
       allowPrivateNetwork: flags.has("--allow-local"),
+      ...(rawPurchaseId ? { purchaseId: purchaseId(rawPurchaseId) } : {}),
       ...(variantHint ? { variantHint } : {}),
       ...(maxTotalCents !== undefined ? { maxTotalCents } : {}),
       ...(tier ? { proxyTier: tier } : {}),
