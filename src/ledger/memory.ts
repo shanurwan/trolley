@@ -1,8 +1,9 @@
 import type { Approval, PaymentAttempt, Quote } from "../types/checkout.js";
-import type { ApprovalId, AttemptId, PurchaseId, QuoteId } from "../types/money.js";
+import type { ApprovalId, AttemptId, PurchaseId, QuoteId, TenantId } from "../types/money.js";
 import { DuplicatePaymentError, type LedgerStore, type UpdateAttemptInput } from "./store.js";
 
 const BLOCKING_STATUSES = new Set(["pending", "waiting_for_shopper", "succeeded", "ambiguous"]);
+const UNRESOLVED_STATUSES = new Set(["pending", "waiting_for_shopper", "ambiguous"]);
 
 /**
  * Zero-dependency local transactional ledger enforcing the exact same
@@ -38,6 +39,34 @@ export class InMemoryLedgerStore implements LedgerStore {
     this.attempts.set(attempt.id, attempt);
   }
 
+  async claimWaitingAttempt(id: AttemptId): Promise<PaymentAttempt | undefined> {
+    const current = this.attempts.get(id);
+    if (!current || current.status !== "waiting_for_shopper") {
+      return undefined;
+    }
+    const claimed: PaymentAttempt = {
+      ...current,
+      status: "pending",
+      updatedAt: new Date(),
+    };
+    this.attempts.set(id, claimed);
+    return claimed;
+  }
+
+  async findUnresolvedAttemptForProduct(
+    tid: TenantId,
+    productUrl: string,
+  ): Promise<PaymentAttempt | undefined> {
+    for (const existing of this.attempts.values()) {
+      if (existing.tenantId !== tid || !UNRESOLVED_STATUSES.has(existing.status)) continue;
+      const quote = this.quotes.get(existing.quoteId);
+      if (quote && quote.productUrl === productUrl) {
+        return existing;
+      }
+    }
+    return undefined;
+  }
+
   async getPaymentAttempt(id: AttemptId): Promise<PaymentAttempt | undefined> {
     return this.attempts.get(id);
   }
@@ -46,6 +75,9 @@ export class InMemoryLedgerStore implements LedgerStore {
     const current = this.attempts.get(id);
     if (!current) {
       throw new Error(`PaymentAttempt not found: ${id}`);
+    }
+    if (current.status === "succeeded") {
+      throw new Error(`Refusing to overwrite terminal 'succeeded' PaymentAttempt ${id}.`);
     }
 
     const updated: PaymentAttempt = {

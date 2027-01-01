@@ -20,6 +20,7 @@ import {
   type AttemptId,
   type PurchaseId,
   type QuoteId,
+  type TenantId,
 } from "../types/money.js";
 import { DuplicatePaymentError, type LedgerStore, type UpdateAttemptInput } from "./store.js";
 
@@ -170,6 +171,37 @@ export class PostgresLedgerStore implements LedgerStore {
     }
   }
 
+  async claimWaitingAttempt(id: AttemptId): Promise<PaymentAttempt | undefined> {
+    const res = await this.pool.query(
+      `UPDATE payment_attempts
+       SET status = 'pending', updated_at = NOW()
+       WHERE id = $1 AND status = 'waiting_for_shopper'
+       RETURNING *`,
+      [id],
+    );
+    const row = res.rows[0];
+    return row ? mapAttemptRow(row) : undefined;
+  }
+
+  async findUnresolvedAttemptForProduct(
+    tid: TenantId,
+    productUrl: string,
+  ): Promise<PaymentAttempt | undefined> {
+    const res = await this.pool.query(
+      `SELECT pa.*
+       FROM payment_attempts pa
+       JOIN quotes q ON q.id = pa.quote_id
+       WHERE pa.tenant_id = $1
+         AND q.product_url = $2
+         AND pa.status IN ('pending', 'waiting_for_shopper', 'ambiguous')
+       ORDER BY pa.created_at DESC
+       LIMIT 1`,
+      [tid, productUrl],
+    );
+    const row = res.rows[0];
+    return row ? mapAttemptRow(row) : undefined;
+  }
+
   async getPaymentAttempt(id: AttemptId): Promise<PaymentAttempt | undefined> {
     const res = await this.pool.query(`SELECT * FROM payment_attempts WHERE id = $1`, [id]);
     const row = res.rows[0];
@@ -185,7 +217,7 @@ export class PostgresLedgerStore implements LedgerStore {
            error_message = COALESCE($5, error_message),
            telemetry_json = COALESCE($6, telemetry_json),
            updated_at = NOW()
-       WHERE id = $1
+       WHERE id = $1 AND status <> 'succeeded'
        RETURNING *`,
       [
         id,
@@ -198,6 +230,10 @@ export class PostgresLedgerStore implements LedgerStore {
     );
     const row = res.rows[0];
     if (!row) {
+      const existing = await this.getPaymentAttempt(id);
+      if (existing?.status === "succeeded") {
+        throw new Error(`Refusing to overwrite terminal 'succeeded' PaymentAttempt ${id}.`);
+      }
       throw new Error(`PaymentAttempt not found: ${id}`);
     }
     return mapAttemptRow(row);

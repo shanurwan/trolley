@@ -136,6 +136,21 @@ export class PaymentGate {
       };
     }
 
+    // Backstop (Issue #2): even if caller forgot to reuse purchaseId across quotes,
+    // block paying for the same product while an unresolved ambiguous/waiting attempt exists.
+    const unresolvedSameProduct = await this.ledger.findUnresolvedAttemptForProduct(
+      quote.tenantId,
+      quote.productUrl,
+    );
+    if (unresolvedSameProduct) {
+      return {
+        ok: false,
+        failureCode: "duplicate_payment",
+        reason: `Unresolved attempt ${unresolvedSameProduct.id} (${unresolvedSameProduct.status}) already exists for ${quote.productUrl}. Resolve it before paying again.`,
+        attempt: unresolvedSameProduct,
+      };
+    }
+
     if (this.proxyRouter && input.sessionId) {
       this.proxyRouter.lockForPayment(input.sessionId);
     }
@@ -212,36 +227,37 @@ export class PaymentGate {
 
   /**
    * Resumes a single attempt currently in 'waiting_for_shopper' (e.g., after shopper completes 3-D Secure
-   * or bank OTP). Transitions that exact attempt to 'succeeded', 'failed_safe', or 'ambiguous' without
-   * ever creating a second payment attempt.
+   * or bank OTP). Atomically claims 'waiting_for_shopper' -> 'pending' first so concurrent resume calls
+   * cannot race or overwrite a 'succeeded' result.
    */
   async resumeHandoff(params: {
     attemptId: AttemptId;
     resolveHandoff: (attempt: PaymentAttempt) => Promise<ResumeHandoffResult>;
   }): Promise<GatedPaymentResult> {
-    const attempt = await this.ledger.getPaymentAttempt(params.attemptId);
-    if (!attempt) {
-      return {
-        ok: false,
-        failureCode: "approval_invalid",
-        reason: `PaymentAttempt ${params.attemptId} not found.`,
-      };
-    }
-    if (attempt.status !== "waiting_for_shopper") {
+    const claimed = await this.ledger.claimWaitingAttempt(params.attemptId);
+    if (!claimed) {
+      const existing = await this.ledger.getPaymentAttempt(params.attemptId);
+      if (!existing) {
+        return {
+          ok: false,
+          failureCode: "approval_invalid",
+          reason: `PaymentAttempt ${params.attemptId} not found.`,
+        };
+      }
       return {
         ok: false,
         failureCode: "duplicate_payment",
-        reason: `Cannot resume attempt ${attempt.id}: current status is '${attempt.status}', expected 'waiting_for_shopper'.`,
-        attempt,
+        reason: `Cannot resume attempt ${existing.id}: current status is '${existing.status}', expected 'waiting_for_shopper'.`,
+        attempt: existing,
       };
     }
 
     try {
-      const outcome = await params.resolveHandoff(attempt);
-      return await this.finalizeOutcome(attempt.id, outcome);
+      const outcome = await params.resolveHandoff(claimed);
+      return await this.finalizeOutcome(claimed.id, outcome);
     } catch (err: unknown) {
       const safeMessage = redactPaymentSecrets(err instanceof Error ? err.message : String(err));
-      const finalized = await this.ledger.updatePaymentAttempt(attempt.id, {
+      const finalized = await this.ledger.updatePaymentAttempt(claimed.id, {
         status: "ambiguous",
         failureCode: "ambiguous_payment",
         errorMessage: `Unexpected error while resuming handoff: ${safeMessage}`,

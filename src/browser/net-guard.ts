@@ -26,6 +26,9 @@ PRIVATE_BLOCKLIST.addSubnet("240.0.0.0", 4, "ipv4");        // Reserved / broadc
 // IPv6 non-public ranges
 PRIVATE_BLOCKLIST.addAddress("::", "ipv6");                 // Unspecified
 PRIVATE_BLOCKLIST.addAddress("::1", "ipv6");                // Loopback
+PRIVATE_BLOCKLIST.addSubnet("64:ff9b::", 96, "ipv6");       // RFC 6052 Well-Known NAT64 prefix
+PRIVATE_BLOCKLIST.addSubnet("64:ff9b:1::", 48, "ipv6");     // RFC 8215 Local-Use NAT64 prefix
+PRIVATE_BLOCKLIST.addSubnet("100::", 64, "ipv6");           // RFC 6666 Discard-Only prefix
 PRIVATE_BLOCKLIST.addSubnet("fc00::", 7, "ipv6");           // Unique local (fc00::/7, fd00::1)
 PRIVATE_BLOCKLIST.addSubnet("fe80::", 10, "ipv6");          // Link-local
 PRIVATE_BLOCKLIST.addSubnet("ff00::", 8, "ipv6");           // Multicast
@@ -111,7 +114,22 @@ export async function assertSafeUrlWithDns(
   rawUrl: string,
   allowPrivateNetwork: boolean,
   verifiedHostCache?: Set<string>,
+  allowedTestOrigins?: ReadonlySet<string>,
 ): Promise<URL> {
+  if (allowedTestOrigins) {
+    try {
+      const candidate = new URL(rawUrl);
+      if (
+        (candidate.protocol === "http:" || candidate.protocol === "https:") &&
+        allowedTestOrigins.has(candidate.origin)
+      ) {
+        return candidate;
+      }
+    } catch {
+      // Fall through to standard error handling.
+    }
+  }
+
   const parsed = assertSafeProductUrl(rawUrl, allowPrivateNetwork);
   if (allowPrivateNetwork) {
     return parsed;

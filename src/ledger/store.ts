@@ -6,7 +6,7 @@ import type {
   Quote,
   RunTelemetry,
 } from "../types/checkout.js";
-import type { ApprovalId, AttemptId, PurchaseId, QuoteId } from "../types/money.js";
+import type { ApprovalId, AttemptId, PurchaseId, QuoteId, TenantId } from "../types/money.js";
 
 export class DuplicatePaymentError extends Error {
   readonly existingAttempt: PaymentAttempt;
@@ -41,6 +41,23 @@ export interface LedgerStore {
    * Throws DuplicatePaymentError otherwise.
    */
   acquirePaymentAttempt(attempt: PaymentAttempt): Promise<void>;
+
+  /**
+   * Atomically claims an attempt in 'waiting_for_shopper' by transitioning it to 'pending'.
+   * Guarantees strictly ONE concurrent resumeHandoff() caller can win the claim.
+   * Returns undefined if the attempt does not exist or is no longer in 'waiting_for_shopper'.
+   */
+  claimWaitingAttempt(id: AttemptId): Promise<PaymentAttempt | undefined>;
+
+  /**
+   * Safety backstop when a caller re-quotes the same product without carrying purchaseId:
+   * finds any unresolved ('pending', 'waiting_for_shopper', 'ambiguous') attempt for the
+   * same tenantId and normalized productUrl.
+   */
+  findUnresolvedAttemptForProduct(
+    tenantId: TenantId,
+    productUrl: string,
+  ): Promise<PaymentAttempt | undefined>;
 
   getPaymentAttempt(id: AttemptId): Promise<PaymentAttempt | undefined>;
   updatePaymentAttempt(id: AttemptId, update: UpdateAttemptInput): Promise<PaymentAttempt>;

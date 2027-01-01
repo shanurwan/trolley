@@ -67,6 +67,8 @@ export interface QuoteRunRequest {
   readonly headless?: boolean;
   /** Must be explicitly true for localhost/private-network test servers (SSRF guard). */
   readonly allowPrivateNetwork?: boolean;
+  /** Narrow allowlist of specific test origins (keeps SSRF guard active for all redirect hops). */
+  readonly allowedTestOrigins?: readonly string[];
 }
 
 export type QuoteRunResult =
@@ -186,8 +188,9 @@ export class RealWebQuoteEngine {
 
     try {
       const allowPrivate = req.allowPrivateNetwork ?? false;
+      const allowedOrigins = req.allowedTestOrigins ? new Set(req.allowedTestOrigins) : undefined;
       const verifiedHosts = new Set<string>();
-      const parsedUrl = await assertSafeUrlWithDns(req.productUrl, allowPrivate, verifiedHosts);
+      const parsedUrl = await assertSafeUrlWithDns(req.productUrl, allowPrivate, verifiedHosts, allowedOrigins);
       const expectedDomain = parsedUrl.hostname;
 
       const lease = this.proxyRouter.acquire(sid, req.shippingCountryCode, req.proxyTier);
@@ -233,19 +236,10 @@ export class RealWebQuoteEngine {
 
       context.on("page", attachMeters);
 
-      // HARD QUOTE-ONLY SAFETY & SSRF BOUNDARY across ALL pages, iframes, redirects, and popups.
+      // HARD QUOTE-ONLY SAFETY & SSRF BOUNDARY across ALL pages, iframes, server 3xx redirects, and popups.
       await context.route("**/*", async (route) => {
         try {
           const request = route.request();
-
-          if (!allowPrivate) {
-            try {
-              await assertSafeUrlWithDns(request.url(), false, verifiedHosts);
-            } catch {
-              await route.abort("blockedbyclient");
-              return;
-            }
-          }
 
           if (isPaymentSubmitRequest(request)) {
             blockedPaymentRequests++;
@@ -257,6 +251,65 @@ export class RealWebQuoteEngine {
           const resourceType = request.resourceType();
           if (resourceType === "media" || resourceType === "font") {
             await route.abort();
+            return;
+          }
+
+          if (!allowPrivate) {
+            // Manually follow redirects with maxRedirects: 0 so every 301/302/307/308 Location
+            // header is validated via DNS + net.BlockList BEFORE any packet touches a private IP (Issue #8).
+            let hopUrl = request.url();
+            let hopMethod = request.method();
+            const postData = request.postDataBuffer();
+            let finalResponse;
+
+            for (let hop = 0; hop < 10; hop++) {
+              try {
+                await assertSafeUrlWithDns(hopUrl, false, verifiedHosts, allowedOrigins);
+              } catch {
+                await route.abort("blockedbyclient");
+                return;
+              }
+
+              if (
+                hop > 0 &&
+                isPaymentSubmitRequest({
+                  method: () => hopMethod,
+                  url: () => hopUrl,
+                  postData: () => postData?.toString("utf8") ?? null,
+                })
+              ) {
+                blockedPaymentRequests++;
+                await route.abort("blockedbyclient");
+                return;
+              }
+
+              recordSafe(0, (postData?.byteLength ?? 0) + hopUrl.length + 250);
+              const res = await route.fetch({
+                url: hopUrl,
+                method: hopMethod,
+                maxRedirects: 0,
+              });
+
+              const status = res.status();
+              const location = res.headers()["location"];
+              if (status >= 300 && status < 400 && location) {
+                hopUrl = new URL(location, hopUrl).toString();
+                if (status === 303 || ((status === 301 || status === 302) && hopMethod.toUpperCase() === "POST")) {
+                  hopMethod = "GET";
+                }
+                continue;
+              }
+
+              finalResponse = res;
+              break;
+            }
+
+            if (!finalResponse) {
+              await route.abort("blockedbyclient");
+              return;
+            }
+
+            await route.fulfill({ response: finalResponse });
             return;
           }
 
@@ -634,16 +687,42 @@ export class RealWebQuoteEngine {
       }
     }
 
-    // 2. Try clickable swatch/radio/button controls — exact match first, then word-boundary match.
+    // 2. Try clickable swatch/radio/button controls scoped strictly to product option controls
+    // (never generic page buttons like "View large image", Issue #6).
+    const ACTION_VERB_PREFIX_RE =
+      /^(view|zoom|open|show|close|hide|read|learn|see|add|buy|shop|share|save|compare|expand|enlarge)\b/i;
+    const optionControlSelector = [
+      'fieldset button',
+      'fieldset label',
+      '[role="radiogroup"] button',
+      '[role="radiogroup"] label',
+      '[role="radiogroup"] [role="radio"]',
+      '[class*="variant" i] button',
+      '[class*="variant" i] label',
+      '[class*="option" i] button',
+      '[class*="option" i] label',
+      '[class*="swatch" i] button',
+      '[class*="swatch" i] label',
+      '[data-option] button',
+      '[data-variant] button',
+      'button[data-option]',
+      'button[data-variant]',
+      'label[data-option]',
+      'label[data-variant]',
+      '[role="radio"]',
+    ].join(", ");
+
     for (const matcher of [exactRe, wordBoundaryRe]) {
-      const candidates = page.locator('button, label, [role="radio"]');
+      const candidates = page.locator(optionControlSelector);
       const count = await candidates.count().catch(() => 0);
       for (let i = 0; i < Math.min(count, 60); i++) {
         const el = candidates.nth(i);
         if (!(await el.isVisible().catch(() => false))) continue;
         const text = (await el.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
-        if (!matcher.test(text)) continue;
-        if (FORBIDDEN_CLICK_LABEL_PATTERN.test(text)) continue;
+        if (!text || !matcher.test(text)) continue;
+        if (FORBIDDEN_CLICK_LABEL_PATTERN.test(text) || ACTION_VERB_PREFIX_RE.test(text)) continue;
+        // For non-exact matches, reject long descriptive sentences (option labels are short).
+        if (matcher !== exactRe && text.split(/\s+/).length > 3) continue;
         try {
           await el.click({ timeout: 3000 });
           return { matched: true, selectedLabel: text };

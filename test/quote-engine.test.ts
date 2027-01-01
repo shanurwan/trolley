@@ -174,13 +174,14 @@ function startTestStore(): Promise<{
     }
 
     if (url === "/shipping-banner-only") {
-      // Issue #3 & #4 repro: $49 product page with no checkout button and "Free shipping on orders over $49".
+      // Issue #3, #4, & #6 repro: $49 product page with no size options, only a "View large image" button.
       res.end(`<!doctype html>
       <html>
       <head><title>Earbuds</title></head>
       <body>
         <h1>Dime 3 Earbuds</h1>
         <p>$49.00</p>
+        <button type="button">View large image</button>
         <footer>Free shipping on orders over $49</footer>
       </body>
       </html>`);
@@ -442,13 +443,14 @@ test("Money parsing, payment URL matching, and SSRF guard unit regressions (H1/H
     true,
   );
 
-  // SSRF guard blocks all private/loopback/CGNAT/IPv6-mapped/trailing-dot/file URLs (Issue #8).
+  // SSRF guard blocks all private/loopback/CGNAT/NAT64/IPv6-mapped/trailing-dot/file URLs (Issue #8).
   for (const badUrl of [
     "http://127.0.0.1:8080/test",
     "http://127.0.0.2/test",
     "http://0.0.0.0/test",
     "http://localhost./test",
     "http://[::ffff:10.0.0.1]/test",
+    "http://[64:ff9b::a00:1]/test",
     "http://[fd00::1]/test",
     "http://100.64.0.1/test",
     "http://169.254.169.254/latest/meta-data/",
@@ -561,9 +563,60 @@ test("Unmatched variantHint fails with variant_not_found instead of copying fake
     });
     assert.equal(singleLetter.ok, false);
     if (!singleLetter.ok) assert.equal(singleLetter.failureCode, "variant_not_found");
+
+    // Reopened Issue #6 repro: "View large image" button must NOT match variantHint "Large"!
+    const viewLargeImage = await engine.runQuote({
+      tenantId: tenantId("test_user"),
+      productUrl: `${baseUrl}/shipping-banner-only`,
+      shippingCountryCode: "US",
+      variantHint: "Large",
+      allowPrivateNetwork: true,
+    });
+    assert.equal(viewLargeImage.ok, false);
+    if (!viewLargeImage.ok) assert.equal(viewLargeImage.failureCode, "variant_not_found");
   } finally {
     server.closeAllConnections();
     server.close();
+  }
+});
+
+test("Server 302 redirect from an allowed host to an internal IP is blocked before hitting internal server (Reopened Issue #8)", async () => {
+  let secretHits = 0;
+  const secretServer = createServer((_req, res) => {
+    secretHits++;
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end("<html><body><p>$1.00 INTERNAL SECRET</p></body></html>");
+  });
+  await new Promise<void>((r) => secretServer.listen(0, "127.0.0.2", () => r()));
+  const secretPort = (secretServer.address() as AddressInfo).port;
+
+  const redirector = createServer((_req, res) => {
+    res.writeHead(302, { location: `http://127.0.0.2:${secretPort}/secret` });
+    res.end();
+  });
+  await new Promise<void>((r) => redirector.listen(0, "127.0.0.1", () => r()));
+  const redirectPort = (redirector.address() as AddressInfo).port;
+  const allowedOrigin = `http://127.0.0.1:${redirectPort}`;
+
+  try {
+    const engine = new RealWebQuoteEngine({
+      ledger: new InMemoryLedgerStore(),
+      proxyRouter: new ProxyRouter(),
+    });
+    const res = await engine.runQuote({
+      tenantId: tenantId("test_user"),
+      productUrl: `${allowedOrigin}/go`,
+      shippingCountryCode: "US",
+      allowPrivateNetwork: false,
+      allowedTestOrigins: [allowedOrigin],
+    });
+    assert.equal(res.ok, false);
+    assert.equal(secretHits, 0, "Internal 127.0.0.2 server must NEVER receive a redirected request");
+  } finally {
+    redirector.closeAllConnections();
+    redirector.close();
+    secretServer.closeAllConnections();
+    secretServer.close();
   }
 });
 
