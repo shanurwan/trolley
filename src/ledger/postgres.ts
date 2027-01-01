@@ -170,6 +170,18 @@ export class PostgresLedgerStore implements LedgerStore {
     }
   }
 
+  async claimWaitingAttempt(id: AttemptId): Promise<PaymentAttempt | undefined> {
+    const res = await this.pool.query(
+      `UPDATE payment_attempts
+       SET status = 'pending', updated_at = NOW()
+       WHERE id = $1 AND status = 'waiting_for_shopper'
+       RETURNING *`,
+      [id],
+    );
+    const row = res.rows[0];
+    return row ? mapAttemptRow(row) : undefined;
+  }
+
   async getPaymentAttempt(id: AttemptId): Promise<PaymentAttempt | undefined> {
     const res = await this.pool.query(`SELECT * FROM payment_attempts WHERE id = $1`, [id]);
     const row = res.rows[0];
@@ -185,7 +197,7 @@ export class PostgresLedgerStore implements LedgerStore {
            error_message = COALESCE($5, error_message),
            telemetry_json = COALESCE($6, telemetry_json),
            updated_at = NOW()
-       WHERE id = $1
+       WHERE id = $1 AND status <> 'succeeded'
        RETURNING *`,
       [
         id,
@@ -198,6 +210,10 @@ export class PostgresLedgerStore implements LedgerStore {
     );
     const row = res.rows[0];
     if (!row) {
+      const existing = await this.getPaymentAttempt(id);
+      if (existing?.status === "succeeded") {
+        throw new Error(`Refusing to overwrite terminal 'succeeded' PaymentAttempt ${id}.`);
+      }
       throw new Error(`PaymentAttempt not found: ${id}`);
     }
     return mapAttemptRow(row);

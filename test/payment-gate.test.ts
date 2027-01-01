@@ -285,3 +285,58 @@ test("handoff_required saves as waiting_for_shopper, blocks duplicate payments, 
   assert.equal(secondResume.ok, false);
   assert.equal(secondResume.failureCode, "duplicate_payment");
 });
+
+test("two concurrent resumeHandoff calls cannot overwrite succeeded with a slower failed_safe (Issue #19)", async () => {
+  const ledger = new InMemoryLedgerStore();
+  const sharedPurchase = purchaseId("pur_resume_race");
+  const q1 = await seedQuoteAndApproval(ledger, { qid: "qt_r1", aid: "app_r1", pid: sharedPurchase });
+  const q2 = await seedQuoteAndApproval(ledger, { qid: "qt_r2", aid: "app_r2", pid: sharedPurchase });
+
+  let providerCalls = 0;
+  const provider: PaymentProvider = {
+    name: "3ds-race-provider",
+    async execute() {
+      providerCalls++;
+      return { outcome: "handoff_required", challengeType: "3ds", reason: "Bank confirmation required" };
+    },
+  };
+
+  const gate = new PaymentGate({ ledger, provider });
+  const paused = await gate.execute({ quoteId: q1.qid, approvalId: q1.aid, liveBasket: q1.basket });
+  assert.equal(paused.ok, false);
+  assert.equal(paused.attempt?.status, "waiting_for_shopper");
+
+  let resolveCalls = 0;
+  const [resFast, resSlow] = await Promise.all([
+    gate.resumeHandoff({
+      attemptId: paused.attempt!.id,
+      resolveHandoff: async () => {
+        resolveCalls++;
+        await new Promise((r) => setTimeout(r, 20));
+        return { outcome: "succeeded", merchantOrderId: "ord_race_win" };
+      },
+    }),
+    gate.resumeHandoff({
+      attemptId: paused.attempt!.id,
+      resolveHandoff: async () => {
+        resolveCalls++;
+        await new Promise((r) => setTimeout(r, 60));
+        return { outcome: "failed_safe", failureCode: "provider_declined", reason: "Stale timeout" };
+      },
+    }),
+  ]);
+
+  assert.equal(resolveCalls, 1);
+  assert.equal(resFast.ok, true);
+  assert.equal(resSlow.ok, false);
+  assert.equal(resSlow.failureCode, "duplicate_payment");
+
+  const finalAttempt = await ledger.getPaymentAttempt(paused.attempt!.id);
+  assert.equal(finalAttempt?.status, "succeeded");
+  assert.equal(finalAttempt?.merchantOrderId, "ord_race_win");
+
+  const retry = await gate.execute({ quoteId: q2.qid, approvalId: q2.aid, liveBasket: q2.basket });
+  assert.equal(retry.ok, false);
+  assert.equal(retry.failureCode, "duplicate_payment");
+  assert.equal(providerCalls, 1);
+});
