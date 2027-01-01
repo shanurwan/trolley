@@ -15,7 +15,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "tsx --test test/*.test.ts",
+    "test": "tsx --test --test-force-exit test/*.test.ts",
     "cli": "tsx src/cli.ts",
     "mcp": "tsx src/mcp/server.ts"
   },

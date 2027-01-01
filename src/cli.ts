@@ -1,25 +1,172 @@
 #!/usr/bin/env node
-import { runGuards } from "./guards/runner.js";
-import { createTrolleyMcpServer } from "./mcp/server.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { RealWebQuoteEngine } from "./browser/quote-engine.js";
+import { FileRecipeCache } from "./browser/recipe-cache.js";
+import { BENCHMARK_STORES } from "./browser/stores.js";
+import { runGuards } from "./guards/runner.js";
+import { InMemoryLedgerStore } from "./ledger/memory.js";
+import { createTrolleyMcpServer } from "./mcp/server.js";
+import { proxyPoolFromEnv, ProxyRouter, type ProxyTier } from "./proxy/router.js";
 import { BasketSnapshotSchema } from "./types/checkout.js";
-import { cents, dollarsToCents, watchId } from "./types/money.js";
+import { cents, dollarsToCents, formatCents, tenantId, watchId } from "./types/money.js";
 import { evaluatePriceObservation } from "./watchers/price-watcher.js";
 
 const [, , command, ...rest] = process.argv;
+const VALID_TIERS = new Set<ProxyTier>(["direct", "isp", "residential"]);
+const VALUE_FLAGS = new Set(["--country", "--max", "--variant", "--tier"]);
+
+function parseArgs(args: readonly string[]): {
+  positional: string[];
+  flags: Map<string, string | true>;
+} {
+  const positional: string[] = [];
+  const flags = new Map<string, string | true>();
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg.startsWith("--")) {
+      if (VALUE_FLAGS.has(arg)) {
+        const val = args[i + 1];
+        if (!val || val.startsWith("--")) {
+          throw new Error(`Flag ${arg} requires a value.`);
+        }
+        flags.set(arg, val);
+        i++;
+      } else {
+        flags.set(arg, true);
+      }
+    } else {
+      positional.push(arg);
+    }
+  }
+  return { positional, flags };
+}
+
+function parseTier(raw: string | true | undefined): ProxyTier | undefined {
+  if (raw === undefined || raw === true) return undefined;
+  if (!VALID_TIERS.has(raw as ProxyTier)) {
+    throw new Error(`Invalid --tier '${raw}'. Expected one of: direct, isp, residential.`);
+  }
+  return raw as ProxyTier;
+}
 
 async function main() {
   if (!command || command === "--help" || command === "-h") {
     console.log(`trolley — open-source personal shopping agent
 
 Commands:
+  trolley quote <url> [--country US] [--max 100] [--variant "..."] [--tier direct|isp|residential]
+                          Navigate a real store (strictly quote-only), run guards, and print landed total
+  trolley gym [--live] [--tier direct|isp|residential]
+                          Run the 5-store worldwide quote benchmark corpus (quote-only)
   trolley guards --demo   Run built-in checkout guards on a sneaky subscription + fee trap
   trolley watch  --demo   Compare a fake "20% off + shipping jump" promo vs a real landed drop
   trolley mcp             Start Trolley MCP server over stdio`);
     return;
   }
 
-  if (command === "guards" && rest.includes("--demo")) {
+  const { positional, flags } = parseArgs(rest);
+
+  if (command === "quote") {
+    const url = positional[0];
+    if (!url) {
+      console.error("Usage: trolley quote <productUrl> [--country US] [--max 100]");
+      process.exitCode = 1;
+      return;
+    }
+
+    const country = typeof flags.get("--country") === "string" ? (flags.get("--country") as string) : "US";
+    const maxRaw = flags.get("--max");
+    let maxTotalCents;
+    if (typeof maxRaw === "string") {
+      const parsed = Number(maxRaw);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        throw new Error(`Invalid --max '${maxRaw}'. Expected a positive number in dollars.`);
+      }
+      maxTotalCents = dollarsToCents(parsed);
+    }
+    const variantHint = typeof flags.get("--variant") === "string" ? (flags.get("--variant") as string) : undefined;
+    const tier = parseTier(flags.get("--tier"));
+
+    const ledger = new InMemoryLedgerStore();
+    const proxyRouter = new ProxyRouter(proxyPoolFromEnv());
+    const recipes = new FileRecipeCache(".trolley/recipes.json");
+    const engine = new RealWebQuoteEngine({ ledger, proxyRouter, recipes });
+
+    const result = await engine.runQuote({
+      tenantId: tenantId("cli_user"),
+      productUrl: url,
+      shippingCountryCode: country,
+      allowPrivateNetwork: flags.has("--allow-local"),
+      ...(variantHint ? { variantHint } : {}),
+      ...(maxTotalCents !== undefined ? { maxTotalCents } : {}),
+      ...(tier ? { proxyTier: tier } : {}),
+    });
+
+    console.log(JSON.stringify(result, null, 2));
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (command === "gym") {
+    if (!flags.has("--live")) {
+      console.log(
+        JSON.stringify(
+          {
+            note: "Pass --live to execute real Playwright quote-only runs across the 5-store corpus.",
+            stores: BENCHMARK_STORES,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
+    const tier = parseTier(flags.get("--tier"));
+    const ledger = new InMemoryLedgerStore();
+    const proxyRouter = new ProxyRouter(proxyPoolFromEnv());
+    const recipes = new FileRecipeCache(".trolley/recipes.json");
+    const engine = new RealWebQuoteEngine({ ledger, proxyRouter, recipes });
+
+    const rows = [];
+    for (const store of BENCHMARK_STORES) {
+      const res = await engine.runQuote({
+        tenantId: tenantId("gym"),
+        productUrl: store.url,
+        shippingCountryCode: store.shippingCountry,
+        ...(tier ? { proxyTier: tier } : {}),
+      });
+
+      rows.push({
+        store: store.id,
+        domain: store.domain,
+        platform: store.platform,
+        ok: res.ok,
+        ...(res.ok
+          ? {
+              quoteStage: res.quoteStage,
+              total: formatCents(res.quote.basket.totalCents, res.quote.basket.currency),
+              guardsPassed: res.quote.guardReport.passed,
+              guardBlocks: res.quote.guardReport.blockedBy.map((b) => b.guardId),
+            }
+          : {
+              failureCode: res.failureCode,
+              reason: res.reason,
+            }),
+        obstaclesHandled: res.obstaclesHandled,
+        blockedPaymentRequests: res.blockedPaymentRequests,
+        durationMs: res.telemetry.durationMs,
+        proxyTier: res.telemetry.proxyTier,
+        kbTransferred: Math.round((res.telemetry.proxyBytesIn + res.telemetry.proxyBytesOut) / 1024),
+        proxyCostUsd: res.telemetry.proxyCostUsd,
+      });
+    }
+
+    console.log(JSON.stringify({ runAt: new Date().toISOString(), results: rows }, null, 2));
+    return;
+  }
+
+  if (command === "guards" && flags.has("--demo")) {
     const sneakyBasket = BasketSnapshotSchema.parse({
       merchantDomain: "roast-goods.example",
       checkoutUrl: "https://roast-goods.example/checkout",
@@ -53,7 +200,7 @@ Commands:
     return;
   }
 
-  if (command === "watch" && rest.includes("--demo")) {
+  if (command === "watch" && flags.has("--demo")) {
     const rule = {
       id: watchId("demo_grinder"),
       productUrl: "https://roast-goods.example/products/hand-grinder",
@@ -96,4 +243,7 @@ Commands:
   process.exitCode = 1;
 }
 
-await main();
+main().catch((err: unknown) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exitCode = 1;
+});

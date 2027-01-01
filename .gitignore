@@ -4,5 +4,6 @@ dist/
 .env.local
 results/
 traces/
+.trolley/
 *.log
 .DS_Store

@@ -2,7 +2,7 @@
 
 Open-source personal shopping agent that gets **real landed checkout quotes**, catches **dark patterns and scams**, watches **true discounts**, and spends money **only when deterministic code agrees with your approval**.
 
-> Status: **Milestone 0 (Foundation)** — Core types, ledger idempotency, ISP/residential proxy router, pre-buy guards, landed-price watcher, Mastra + Claude Agent SDK boundaries, MCP server, and invariant test suite are live. Next up: Milestone 1 (live DTC store quote engine).
+> Status: **Milestone 1 (Real-Web Quote Engine)** — Core invariants, Postgres/local ledger, ISP/residential proxy router, extensible checkout guards, landed-price watcher, Playwright compact AX-tree quote engine (`trolley quote` & `trolley gym`), MCP server, and 28 real-interface tests are live. Next up: Milestone 2 (Direct vs. ISP vs. Residential proxy benchmarks).
 
 ## Why Trolley?
 
@@ -31,6 +31,8 @@ npm test
 Run the CLI:
 
 ```bash
+npx tsx src/cli.ts quote https://fellowproducts.com/products/carter-move-mug --country US
+npx tsx src/cli.ts gym --live
 npx tsx src/cli.ts guards --demo
 npx tsx src/cli.ts watch --demo
 npx tsx src/cli.ts mcp
