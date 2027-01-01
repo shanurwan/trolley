@@ -646,6 +646,7 @@ test("Scoped variant selector ignores media/gallery buttons ('View large image',
     assert.equal(sizesOk.ok, true);
     if (sizesOk.ok) {
       assert.equal(sizesOk.quote.basket.items[0]?.variant, "Large");
+      assert.equal(sizesOk.quote.basket.items[0]?.variantConfirmed, true);
       assert.equal(sizesOk.quote.basket.totalCents, 3300);
     }
 
@@ -659,6 +660,101 @@ test("Scoped variant selector ignores media/gallery buttons ('View large image',
     });
     assert.equal(mismatch.ok, false);
     if (!mismatch.ok) assert.equal(mismatch.failureCode, "variant_not_found");
+  } finally {
+    store.closeAllConnections();
+    store.close();
+  }
+});
+
+test("Variant matcher refuses X-Large/Extra Large and .shipping-options Large parcel, catches two-line and inline cart mismatches, and sets variantConfirmed=false when cart omits variant (PR #25 review)", async () => {
+  const store = createServer((req, res) => {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    if (req.url === "/xlarge-only") {
+      res.end(`<!doctype html><html><head><title>Hoodie</title></head><body>
+        <h1>Hoodie</h1><p>$45.00</p>
+        <select name="size"><option>Small</option><option>X-Large</option><option>Extra Large</option></select>
+        <fieldset><label><input type="radio" name="sz" /> Small</label><label><input type="radio" name="sz" /> X-Large</label></fieldset>
+        <div class="shipping-options"><button type="button">Large parcel</button></div>
+        <button name="add" onclick="location.href='/checkout-none'">Add to Cart</button>
+      </body></html>`);
+      return;
+    }
+    if (req.url === "/multiline-mismatch" || req.url === "/inline-mismatch" || req.url === "/no-cart-variant") {
+      const target =
+        req.url === "/multiline-mismatch"
+          ? "/checkout-multiline-small"
+          : req.url === "/inline-mismatch"
+            ? "/checkout-inline-small"
+            : "/checkout-none";
+      res.end(`<!doctype html><html><head><title>Mug</title></head><body>
+        <h1>Mug</h1><p>$28.00</p>
+        <div class="sizes"><button type="button">Small</button><button type="button">Large</button></div>
+        <button name="add" onclick="location.href='${target}'">Add to Cart</button>
+      </body></html>`);
+      return;
+    }
+    if (req.url === "/checkout-multiline-small") {
+      res.end(`<html><body><div><span>Size</span><br/><span>Small</span></div><p>Subtotal: $28.00</p><p>Shipping: $5.00</p><p>Tax: $0.00</p><p>Order Total: $33.00</p></body></html>`);
+      return;
+    }
+    if (req.url === "/checkout-inline-small") {
+      res.end(`<html><body><p>Mug - Small</p><p>Subtotal: $28.00</p><p>Shipping: $5.00</p><p>Tax: $0.00</p><p>Order Total: $33.00</p></body></html>`);
+      return;
+    }
+    res.end(`<html><body><p>Mug</p><p>Subtotal: $28.00</p><p>Shipping: $5.00</p><p>Tax: $0.00</p><p>Order Total: $33.00</p></body></html>`);
+  });
+  await new Promise<void>((r) => store.listen(0, "127.0.0.1", () => r()));
+  const baseUrl = `http://127.0.0.1:${(store.address() as AddressInfo).port}`;
+
+  try {
+    const engine = new RealWebQuoteEngine({ ledger: new InMemoryLedgerStore(), proxyRouter: new ProxyRouter() });
+
+    // 1. "Large" must NOT match "X-Large", "Extra Large", or ".shipping-options Large parcel".
+    const xlOnly = await engine.runQuote({
+      tenantId: tenantId("test_user"),
+      productUrl: `${baseUrl}/xlarge-only`,
+      shippingCountryCode: "US",
+      variantHint: "Large",
+      allowPrivateNetwork: true,
+    });
+    assert.equal(xlOnly.ok, false);
+    if (!xlOnly.ok) assert.equal(xlOnly.failureCode, "variant_not_found");
+
+    // 2. Two-line "Size\nSmall" mismatch must fail.
+    const multi = await engine.runQuote({
+      tenantId: tenantId("test_user"),
+      productUrl: `${baseUrl}/multiline-mismatch`,
+      shippingCountryCode: "US",
+      variantHint: "Large",
+      allowPrivateNetwork: true,
+    });
+    assert.equal(multi.ok, false);
+    if (!multi.ok) assert.equal(multi.failureCode, "variant_not_found");
+
+    // 3. Inline "Mug - Small" sibling mismatch must fail.
+    const inline = await engine.runQuote({
+      tenantId: tenantId("test_user"),
+      productUrl: `${baseUrl}/inline-mismatch`,
+      shippingCountryCode: "US",
+      variantHint: "Large",
+      allowPrivateNetwork: true,
+    });
+    assert.equal(inline.ok, false);
+    if (!inline.ok) assert.equal(inline.failureCode, "variant_not_found");
+
+    // 4. When cart omits variant entirely, mark variantConfirmed = false instead of claiming confirmed.
+    const unconfirmed = await engine.runQuote({
+      tenantId: tenantId("test_user"),
+      productUrl: `${baseUrl}/no-cart-variant`,
+      shippingCountryCode: "US",
+      variantHint: "Large",
+      allowPrivateNetwork: true,
+    });
+    assert.equal(unconfirmed.ok, true);
+    if (unconfirmed.ok) {
+      assert.equal(unconfirmed.quote.basket.items[0]?.variant, "Large");
+      assert.equal(unconfirmed.quote.basket.items[0]?.variantConfirmed, false);
+    }
   } finally {
     store.closeAllConnections();
     store.close();

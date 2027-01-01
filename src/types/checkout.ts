@@ -33,6 +33,8 @@ export type FailureCode = z.infer<typeof FailureCodeSchema>;
 export const LineItemSchema = z.object({
   title: z.string().min(1),
   variant: z.string().optional(),
+  /** True when cart/checkout text explicitly confirmed the requested variant; false when cart omitted it. */
+  variantConfirmed: z.boolean().optional(),
   quantity: z.number().int().positive(),
   unitPriceCents: CentsSchema,
   recurring: z.boolean().default(false),

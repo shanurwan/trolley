@@ -324,6 +324,7 @@ export class RealWebQuoteEngine {
       const cachedRecipe = await this.recipes.get(expectedDomain);
 
       let selectedVariant: string | undefined;
+      let siblingVariants: readonly string[] = [];
       if (req.variantHint) {
         const variantResult = await this.trySelectVariant(page, req.variantHint);
         if (!variantResult.matched) {
@@ -337,6 +338,7 @@ export class RealWebQuoteEngine {
           };
         }
         selectedVariant = variantResult.selectedLabel;
+        siblingVariants = variantResult.siblingLabels;
       }
 
       if (!req.allowRecurring) {
@@ -443,8 +445,14 @@ export class RealWebQuoteEngine {
       }
 
       const finalSnapshot = await captureCompactSnapshot(page);
+      let variantConfirmed: boolean | undefined;
       if (selectedVariant && req.variantHint && quoteStage !== "product_page") {
-        const variantCheck = verifyCartVariantMatches(finalSnapshot, selectedVariant, req.variantHint);
+        const variantCheck = verifyCartVariantMatches(
+          finalSnapshot,
+          selectedVariant,
+          req.variantHint,
+          siblingVariants,
+        );
         if (!variantCheck.ok) {
           return {
             ok: false,
@@ -455,6 +463,7 @@ export class RealWebQuoteEngine {
             telemetry: buildTelemetry(),
           };
         }
+        variantConfirmed = variantCheck.confirmed;
       }
 
       const basket = extractBasketFromSnapshots({
@@ -464,6 +473,7 @@ export class RealWebQuoteEngine {
         shippingCountryCode: leaseCountry,
         quoteStage,
         ...(selectedVariant ? { selectedVariant } : {}),
+        ...(variantConfirmed !== undefined ? { variantConfirmed } : {}),
       });
 
       // Refuse silent $0.00 quotes when price extraction completely failed.
@@ -619,16 +629,14 @@ export class RealWebQuoteEngine {
   private async trySelectVariant(
     page: Page,
     variantHint: string,
-  ): Promise<{ matched: true; selectedLabel: string } | { matched: false }> {
+  ): Promise<{ matched: true; selectedLabel: string; siblingLabels: readonly string[] } | { matched: false }> {
     const trimmed = variantHint.trim();
     if (!trimmed) return { matched: false };
-    const exactRe = new RegExp(`^${escapeRegex(trimmed)}$`, "i");
-    const wordBoundaryRe = new RegExp(`(^|\\b)${escapeRegex(trimmed)}(\\b|$)`, "i");
 
     // 1. Try product-area <select> dropdowns via selectOption() — skip nav/currency/qty selects.
     const selects = page.locator("select");
     const selectCount = await selects.count().catch(() => 0);
-    for (const matcher of [exactRe, wordBoundaryRe]) {
+    for (const mode of ["exact", "standalone"] as const) {
       for (let i = 0; i < Math.min(selectCount, 8); i++) {
         const sel = selects.nth(i);
         if (!(await sel.isVisible().catch(() => false))) continue;
@@ -650,12 +658,24 @@ export class RealWebQuoteEngine {
         if (NON_VARIANT_SELECT_NAME_RE.test(selectMeta.descriptor)) continue;
 
         const matched = selectMeta.options.find(
-          (opt) => !opt.disabled && opt.label.length > 0 && matcher.test(opt.label),
+          (opt) =>
+            !opt.disabled &&
+            opt.label.length > 0 &&
+            !NON_VARIANT_LABEL_RE.test(opt.label) &&
+            matchesVariantOptionLabel(opt.label, trimmed, mode),
         );
         if (matched) {
           try {
             await sel.selectOption({ label: matched.label });
-            return { matched: true, selectedLabel: matched.label };
+            const siblingLabels = selectMeta.options
+              .map((o) => o.label)
+              .filter(
+                (lbl) =>
+                  lbl.length > 0 &&
+                  lbl.toLowerCase() !== matched.label.toLowerCase() &&
+                  !/^(choose|select|pick)\b/i.test(lbl),
+              );
+            return { matched: true, selectedLabel: matched.label, siblingLabels };
           } catch {
             // Try next control.
           }
@@ -663,8 +683,8 @@ export class RealWebQuoteEngine {
       }
     }
 
-    // 2. Try clickable controls strictly scoped to product option containers (excluding media/gallery/nav chrome).
-    for (const matcher of [exactRe, wordBoundaryRe]) {
+    // 2. Try clickable controls strictly scoped to product option containers (excluding media/shipping/nav chrome).
+    for (const mode of ["exact", "standalone"] as const) {
       const candidates = page.locator('button, label, [role="radio"]');
       const count = await candidates.count().catch(() => 0);
       for (let i = 0; i < Math.min(count, 80); i++) {
@@ -672,10 +692,10 @@ export class RealWebQuoteEngine {
         if (!(await el.isVisible().catch(() => false))) continue;
         const text = (await el.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
         if (!text || text.length > 60) continue;
-        if (!matcher.test(text)) continue;
+        if (!matchesVariantOptionLabel(text, trimmed, mode)) continue;
         if (FORBIDDEN_CLICK_LABEL_PATTERN.test(text) || NON_VARIANT_LABEL_RE.test(text)) continue;
 
-        const eligible = await el
+        const evalInfo = await el
           .evaluate(
             (node, selectors) => {
               if (
@@ -683,24 +703,38 @@ export class RealWebQuoteEngine {
                 node.getAttribute("aria-disabled") === "true" ||
                 Boolean(node.querySelector("input:disabled"))
               ) {
-                return false;
+                return { eligible: false, siblings: [] as string[] };
               }
-              if (node.closest(selectors.excluded)) return false;
+              if (node.closest(selectors.excluded)) return { eligible: false, siblings: [] as string[] };
+              const container = node.closest(selectors.optionContainer);
               const isRadio =
                 node.getAttribute("role") === "radio" || Boolean(node.querySelector('input[type="radio"]'));
-              return isRadio || Boolean(node.closest(selectors.optionContainer));
+              if (!isRadio && !container) return { eligible: false, siblings: [] as string[] };
+              const scope = container ?? node.parentElement;
+              const siblings = scope
+                ? Array.from(scope.querySelectorAll('button, label, [role="radio"]'))
+                    .map((n) => ((n as HTMLElement).innerText || n.textContent || "").replace(/\s+/g, " ").trim())
+                    .filter((t) => t.length > 0 && t.length <= 60)
+                : [];
+              return { eligible: true, siblings };
             },
             {
               optionContainer: VARIANT_OPTION_CONTAINER_SELECTOR,
               excluded: NON_VARIANT_ANCESTOR_SELECTOR,
             },
           )
-          .catch(() => false);
-        if (!eligible) continue;
+          .catch(() => ({ eligible: false, siblings: [] as string[] }));
+        if (!evalInfo.eligible) continue;
 
         try {
           await el.click({ timeout: 3000 });
-          return { matched: true, selectedLabel: text };
+          const siblingLabels = Array.from(new Set(evalInfo.siblings)).filter(
+            (lbl) =>
+              lbl.toLowerCase() !== text.toLowerCase() &&
+              !FORBIDDEN_CLICK_LABEL_PATTERN.test(lbl) &&
+              !NON_VARIANT_LABEL_RE.test(lbl),
+          );
+          return { matched: true, selectedLabel: text, siblingLabels };
         } catch {
           // Try next match.
         }
@@ -812,8 +846,16 @@ export function extractBasketFromSnapshots(params: {
   shippingCountryCode: string;
   quoteStage?: QuoteStage;
   selectedVariant?: string;
+  variantConfirmed?: boolean;
 }): BasketSnapshot {
-  const { productSnapshot, finalSnapshot, fallbackDomain, shippingCountryCode, selectedVariant } = params;
+  const {
+    productSnapshot,
+    finalSnapshot,
+    fallbackDomain,
+    shippingCountryCode,
+    selectedVariant,
+    variantConfirmed,
+  } = params;
   const quoteStage = params.quoteStage ?? "checkout";
   const allLines =
     finalSnapshot.allVisibleLines.length > 0
@@ -891,6 +933,7 @@ export function extractBasketFromSnapshots(params: {
       {
         title: itemTitle,
         ...(selectedVariant ? { variant: selectedVariant } : {}),
+        ...(variantConfirmed !== undefined ? { variantConfirmed } : {}),
         quantity,
         unitPriceCents,
         recurring: false,
@@ -1053,43 +1096,129 @@ const NON_VARIANT_ANCESTOR_SELECTOR = [
   '[class*="carousel" i]',
   '[class*="slider" i]',
   '[class*="lightbox" i]',
+  '[class*="shipping" i]',
+  '[class*="delivery" i]',
+  '[class*="fulfill" i]',
+  '[class*="payment" i]',
+  '[class*="billing" i]',
+  '[id*="shipping" i]',
+  '[id*="delivery" i]',
   "header",
   "nav",
   "footer",
 ].join(", ");
 
-const NON_VARIANT_SELECT_NAME_RE = /\b(currency|country|locale|language|lang|sort|order|qty|quantity)\b/i;
+const NON_VARIANT_SELECT_NAME_RE = /\b(currency|country|locale|language|lang|sort|order|qty|quantity|shipping|delivery)\b/i;
 
 const NON_VARIANT_LABEL_RE =
-  /\b(photo|image|img|gallery|video|zoom|preview|enlarge|thumbnail|slide)\b|^(view|zoom|open|show|close|hide|read|learn|see|add|buy|shop|share|save|compare|remove|delete|next|prev|previous|back)\b/i;
+  /\b(photo|image|img|gallery|video|zoom|preview|enlarge|thumbnail|slide|parcel|shipping|delivery|courier)\b|^(view|zoom|open|show|close|hide|read|learn|see|add|buy|shop|share|save|compare|remove|delete|next|prev|previous|back)\b/i;
+
+const SIZE_MODIFIER_PREFIX_RE =
+  /\b(?:x+|2x|3x|4x|extra|super|ultra|semi|half|quarter|mini|micro|petite|plus|big)\s+$/i;
+
+const SIZE_MODIFIER_SUFFIX_RE = /^\s+(?:tall|petite|plus|wide|narrow|short|long|slim)\b/i;
 
 const CART_VARIANT_LINE_RE = /^(?:variant|size|color|colour|style|option)\s*:\s*(.+)$/i;
+const CART_VARIANT_HEADER_RE = /^(?:variant|size|color|colour|style|option)\s*:?$/i;
 
 /**
- * Verifies that when cart/checkout explicitly displays a Variant/Size/Color line,
- * it does not contradict the requested/selected variant.
+ * Matches a variant option label against a requested hint without letting hyphenated or
+ * size-modified labels ("X-Large", "Extra Large", "Large-Tall") match plain "Large".
+ */
+export function matchesVariantOptionLabel(
+  rawLabel: string,
+  rawHint: string,
+  mode: "exact" | "standalone" = "standalone",
+): boolean {
+  const label = rawLabel.replace(/\s+/g, " ").trim();
+  const hint = rawHint.replace(/\s+/g, " ").trim();
+  if (!label || !hint) return false;
+
+  const escaped = escapeRegex(hint);
+  if (new RegExp(`^${escaped}$`, "i").test(label)) return true;
+
+  // Strip trailing price/stock badges such as "Large ($28.00)" or "Large - In Stock".
+  const stripped = label
+    .replace(/\s*\([^)]*(?:[$€£¥]|stock|sold|available)[^)]*\)\s*$/i, "")
+    .replace(/\s*[-–—]\s*(?:in stock|out of stock|sold out|\+?[$€£¥]\d[\d.,]*)\s*$/i, "")
+    .trim();
+  if (new RegExp(`^${escaped}$`, "i").test(stripped)) return true;
+  if (mode === "exact") return false;
+
+  // Hyphen-aware standalone match: rejects "X-Large", "XX-Large", "Large-Tall".
+  const re = new RegExp(`(?<![A-Za-z0-9-])${escaped}(?![A-Za-z0-9-])`, "ig");
+  for (const m of label.matchAll(re)) {
+    const start = m.index ?? 0;
+    const before = label.slice(0, start);
+    const after = label.slice(start + m[0].length);
+    if (SIZE_MODIFIER_PREFIX_RE.test(before) && !SIZE_MODIFIER_PREFIX_RE.test(`${hint} `)) continue;
+    if (SIZE_MODIFIER_SUFFIX_RE.test(after) && !SIZE_MODIFIER_SUFFIX_RE.test(` ${hint}`)) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Verifies cart/checkout variant text against the requested/selected variant and sibling options:
+ * - Catches same-line ("Size: Small"), two-line ("Size\nSmall"), and inline ("Mug - Small") mismatches.
+ * - Returns `confirmed: true` when cart text confirms the variant, `confirmed: false` when cart omits it.
  */
 export function verifyCartVariantMatches(
   snapshot: CompactPageSnapshot,
   selectedVariant: string,
   requestedHint: string,
-): { ok: true } | { ok: false; observed: string } {
+  siblingLabels: readonly string[] = [],
+): { ok: true; confirmed: boolean } | { ok: false; observed: string } {
   const lines = snapshot.allVisibleLines.length > 0 ? snapshot.allVisibleLines : snapshot.visiblePriceLines;
-  const observed: string[] = [];
-  for (const line of lines) {
-    const match = line.trim().match(CART_VARIANT_LINE_RE);
-    if (match?.[1]) {
-      const value = match[1].trim();
-      if (value) observed.push(value);
+  const expectedTerms = [selectedVariant.trim(), requestedHint.trim()].filter((t) => t.length > 0);
+  const matchesExpected = (val: string) =>
+    expectedTerms.some((term) => matchesVariantOptionLabel(val, term, "standalone"));
+
+  // 1. Explicit labeled lines: same-line ("Size: Small") and two-line ("Size" / "Small").
+  const labeledValues: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!.trim();
+    const sameLine = line.match(CART_VARIANT_LINE_RE);
+    if (sameLine?.[1]?.trim()) {
+      labeledValues.push(sameLine[1].trim());
+      continue;
+    }
+    if (CART_VARIANT_HEADER_RE.test(line)) {
+      const next = lines[i + 1]?.trim();
+      if (next && next.length <= 60 && !/^(subtotal|shipping|tax|total|order\s+total|[$€£¥])/i.test(next)) {
+        labeledValues.push(next);
+      }
     }
   }
-  if (observed.length === 0) return { ok: true };
+  if (labeledValues.length > 0) {
+    return labeledValues.some(matchesExpected)
+      ? { ok: true, confirmed: true }
+      : { ok: false, observed: labeledValues.join(", ") };
+  }
 
-  const expectedTerms = [selectedVariant.trim(), requestedHint.trim()].filter((t) => t.length > 0);
-  const matched = observed.some((val) =>
-    expectedTerms.some((term) => new RegExp(`(^|\\b)${escapeRegex(term)}(\\b|$)`, "i").test(val)),
+  // 2. Inline delimiter / standalone checks using sibling options from the same option group
+  //    (handles "Mug - Small", "Mug / Small", "Mug (Small)", or standalone line "Small").
+  const isMentionedInVariantSlot = (line: string, candidate: string): boolean => {
+    const trimmedLine = line.trim();
+    if (!trimmedLine || trimmedLine.length > 100) return false;
+    if (matchesVariantOptionLabel(trimmedLine, candidate, "exact")) return true;
+    const escaped = escapeRegex(candidate.trim());
+    const delimited = new RegExp(`(?:[-–—/|,(]|:)\\s*${escaped}(?=\\s*(?:[),/|-]|$))`, "i");
+    return delimited.test(trimmedLine) && matchesVariantOptionLabel(trimmedLine, candidate, "standalone");
+  };
+
+  const confirmedInline = lines.some((line) => expectedTerms.some((term) => isMentionedInVariantSlot(line, term)));
+  const mismatchedSiblings = siblingLabels.filter(
+    (sib) =>
+      sib.trim().length > 0 &&
+      !matchesExpected(sib) &&
+      lines.some((line) => isMentionedInVariantSlot(line, sib)),
   );
-  return matched ? { ok: true } : { ok: false, observed: observed.join(", ") };
+
+  if (mismatchedSiblings.length > 0 && !confirmedInline) {
+    return { ok: false, observed: mismatchedSiblings.join(", ") };
+  }
+  return { ok: true, confirmed: confirmedInline };
 }
 
 function escapeRegex(value: string): string {
