@@ -8,10 +8,11 @@ import {
   type BasketSnapshot,
   type Quote,
 } from "../types/checkout.js";
-import { quoteId, type ApprovalId, type Cents, type Millis, type QuoteId, type SessionId, type TenantId } from "../types/money.js";
+import { purchaseId, quoteId, type ApprovalId, type Cents, type Millis, type PurchaseId, type QuoteId, type SessionId, type TenantId } from "../types/money.js";
 
 export interface QuoteWorkflowInput {
   readonly tenantId: TenantId;
+  readonly purchaseId?: PurchaseId;
   readonly productUrl: string;
   readonly maxTotalCents?: Cents;
   readonly allowRecurring?: boolean;
@@ -67,6 +68,7 @@ export class CheckoutWorkflow {
     const now = new Date();
     const quote: Quote = {
       id: quoteId(`qt_${randomUUID()}`),
+      purchaseId: input.purchaseId ?? purchaseId(`pur_${randomUUID()}`),
       tenantId: input.tenantId,
       productUrl: input.productUrl,
       basket,

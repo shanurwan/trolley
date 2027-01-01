@@ -6,6 +6,7 @@ type Brand<T, Name extends string> = T & { readonly [brand]: Name };
 export type Cents = Brand<number, "Cents">;
 export type Millis = Brand<number, "Millis">;
 export type TenantId = Brand<string, "TenantId">;
+export type PurchaseId = Brand<string, "PurchaseId">;
 export type QuoteId = Brand<string, "QuoteId">;
 export type ApprovalId = Brand<string, "ApprovalId">;
 export type AttemptId = Brand<string, "AttemptId">;
@@ -63,6 +64,7 @@ export function secondsToMillis(seconds: number): Millis {
 }
 
 export const tenantId = (id: string): TenantId => id as TenantId;
+export const purchaseId = (id: string): PurchaseId => id as PurchaseId;
 export const quoteId = (id: string): QuoteId => id as QuoteId;
 export const approvalId = (id: string): ApprovalId => id as ApprovalId;
 export const attemptId = (id: string): AttemptId => id as AttemptId;

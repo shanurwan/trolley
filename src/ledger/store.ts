@@ -1,12 +1,19 @@
-import type { Approval, PaymentAttempt, PaymentAttemptStatus, Quote, FailureCode, RunTelemetry } from "../types/checkout.js";
-import type { ApprovalId, AttemptId, QuoteId } from "../types/money.js";
+import type {
+  Approval,
+  FailureCode,
+  PaymentAttempt,
+  PaymentAttemptStatus,
+  Quote,
+  RunTelemetry,
+} from "../types/checkout.js";
+import type { ApprovalId, AttemptId, PurchaseId, QuoteId } from "../types/money.js";
 
 export class DuplicatePaymentError extends Error {
   readonly existingAttempt: PaymentAttempt;
 
-  constructor(quoteId: QuoteId, existingAttempt: PaymentAttempt) {
+  constructor(purchaseId: PurchaseId, existingAttempt: PaymentAttempt) {
     super(
-      `Refusing duplicate payment for quote ${quoteId}: existing attempt ${existingAttempt.id} has status '${existingAttempt.status}'.`,
+      `Refusing duplicate payment for purchase ${purchaseId}: existing attempt ${existingAttempt.id} has status '${existingAttempt.status}'.`,
     );
     this.name = "DuplicatePaymentError";
     this.existingAttempt = existingAttempt;
@@ -30,11 +37,13 @@ export interface LedgerStore {
 
   /**
    * Atomically inserts a new 'pending' payment attempt ONLY if no existing attempt
-   * for the same quoteId has status IN ('pending', 'succeeded', 'ambiguous').
+   * for the same purchaseId has status IN ('pending', 'waiting_for_shopper', 'succeeded', 'ambiguous').
    * Throws DuplicatePaymentError otherwise.
    */
   acquirePaymentAttempt(attempt: PaymentAttempt): Promise<void>;
 
+  getPaymentAttempt(id: AttemptId): Promise<PaymentAttempt | undefined>;
   updatePaymentAttempt(id: AttemptId, update: UpdateAttemptInput): Promise<PaymentAttempt>;
   listPaymentAttempts(quoteId: QuoteId): Promise<readonly PaymentAttempt[]>;
+  listPaymentAttemptsByPurchase(purchaseId: PurchaseId): Promise<readonly PaymentAttempt[]>;
 }

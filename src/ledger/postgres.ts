@@ -1,20 +1,32 @@
 import pg from "pg";
-import type { Approval, BasketSnapshot, FailureCode, GuardReport, PaymentAttempt, PaymentAttemptStatus, Quote, RunTelemetry } from "../types/checkout.js";
+import type {
+  Approval,
+  BasketSnapshot,
+  FailureCode,
+  GuardReport,
+  PaymentAttempt,
+  PaymentAttemptStatus,
+  Quote,
+  RunTelemetry,
+} from "../types/checkout.js";
 import {
   approvalId,
   attemptId,
   cents,
+  purchaseId,
   quoteId,
   tenantId,
   type ApprovalId,
   type AttemptId,
+  type PurchaseId,
   type QuoteId,
 } from "../types/money.js";
 import { DuplicatePaymentError, type LedgerStore, type UpdateAttemptInput } from "./store.js";
 
 /**
  * Production PostgreSQL ledger backed by db/schema.sql.
- * Relies on uq_payment_attempts_one_non_safe_per_quote for race-proof at-most-once payment.
+ * Relies on uq_payment_attempts_one_non_safe_per_purchase for race-proof at-most-once payment
+ * even across re-quotes of the same purchase intent.
  */
 export class PostgresLedgerStore implements LedgerStore {
   private readonly pool: pg.Pool;
@@ -30,12 +42,13 @@ export class PostgresLedgerStore implements LedgerStore {
   async saveQuote(quote: Quote): Promise<void> {
     await this.pool.query(
       `INSERT INTO quotes (
-        id, tenant_id, merchant_domain, product_url, basket_hash, currency,
+        id, purchase_id, tenant_id, merchant_domain, product_url, basket_hash, currency,
         subtotal_cents, shipping_cents, tax_cents, discount_cents, total_cents,
         basket_json, guard_report_json, expires_at, created_at
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
       [
         quote.id,
+        quote.purchaseId,
         quote.tenantId,
         quote.basket.merchantDomain,
         quote.productUrl,
@@ -60,6 +73,7 @@ export class PostgresLedgerStore implements LedgerStore {
     if (!row) return undefined;
     return {
       id: quoteId(row.id as string),
+      purchaseId: purchaseId(row.purchase_id as string),
       tenantId: tenantId(row.tenant_id as string),
       productUrl: row.product_url as string,
       basket: row.basket_json as BasketSnapshot,
@@ -119,11 +133,12 @@ export class PostgresLedgerStore implements LedgerStore {
     try {
       await this.pool.query(
         `INSERT INTO payment_attempts (
-          id, tenant_id, quote_id, approval_id, status, provider,
+          id, purchase_id, tenant_id, quote_id, approval_id, status, provider,
           amount_cents, currency, telemetry_json, created_at, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
         [
           attempt.id,
+          attempt.purchaseId,
           attempt.tenantId,
           attempt.quoteId,
           attempt.approvalId,
@@ -139,14 +154,26 @@ export class PostgresLedgerStore implements LedgerStore {
     } catch (err: unknown) {
       const pgCode = (err as { code?: string }).code;
       if (pgCode === "23505") {
-        const attempts = await this.listPaymentAttempts(attempt.quoteId);
-        const blocking = attempts.find((a) => a.status === "pending" || a.status === "succeeded" || a.status === "ambiguous");
+        const attempts = await this.listPaymentAttemptsByPurchase(attempt.purchaseId);
+        const blocking = attempts.find(
+          (a) =>
+            a.status === "pending" ||
+            a.status === "waiting_for_shopper" ||
+            a.status === "succeeded" ||
+            a.status === "ambiguous",
+        );
         if (blocking) {
-          throw new DuplicatePaymentError(attempt.quoteId, blocking);
+          throw new DuplicatePaymentError(attempt.purchaseId, blocking);
         }
       }
       throw err;
     }
+  }
+
+  async getPaymentAttempt(id: AttemptId): Promise<PaymentAttempt | undefined> {
+    const res = await this.pool.query(`SELECT * FROM payment_attempts WHERE id = $1`, [id]);
+    const row = res.rows[0];
+    return row ? mapAttemptRow(row) : undefined;
   }
 
   async updatePaymentAttempt(id: AttemptId, update: UpdateAttemptInput): Promise<PaymentAttempt> {
@@ -183,11 +210,20 @@ export class PostgresLedgerStore implements LedgerStore {
     );
     return res.rows.map(mapAttemptRow);
   }
+
+  async listPaymentAttemptsByPurchase(id: PurchaseId): Promise<readonly PaymentAttempt[]> {
+    const res = await this.pool.query(
+      `SELECT * FROM payment_attempts WHERE purchase_id = $1 ORDER BY created_at ASC`,
+      [id],
+    );
+    return res.rows.map(mapAttemptRow);
+  }
 }
 
 function mapAttemptRow(row: Record<string, unknown>): PaymentAttempt {
   return {
     id: attemptId(row.id as string),
+    purchaseId: purchaseId(row.purchase_id as string),
     tenantId: tenantId(row.tenant_id as string),
     quoteId: quoteId(row.quote_id as string),
     approvalId: approvalId(row.approval_id as string),

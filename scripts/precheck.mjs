@@ -52,6 +52,10 @@ for (const { file, content } of srcContents) {
       failures.push(`[unredacted-error] ${file}: returning err.message without redactPaymentSecrets().`);
     }
   }
+
+  if (file.includes("guards") && /endsWith\s*\(\s*["']\.myshopify\.com["']\s*\)/.test(content)) {
+    failures.push(`[wildcard-shopify] ${file}: do not trust arbitrary *.myshopify.com domains; verify exact store-owned shopifyDomain.`);
+  }
 }
 
 // 3. Check README CLI commands exist in src/cli.ts.

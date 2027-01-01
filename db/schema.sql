@@ -3,6 +3,7 @@
 
 CREATE TABLE IF NOT EXISTS quotes (
   id                TEXT PRIMARY KEY,
+  purchase_id       TEXT NOT NULL,
   tenant_id         TEXT NOT NULL,
   merchant_domain   TEXT NOT NULL,
   product_url       TEXT NOT NULL,
@@ -38,10 +39,11 @@ CREATE INDEX IF NOT EXISTS idx_approvals_quote ON approvals (quote_id);
 
 CREATE TABLE IF NOT EXISTS payment_attempts (
   id                 TEXT PRIMARY KEY,
+  purchase_id        TEXT NOT NULL,
   tenant_id          TEXT NOT NULL,
   quote_id           TEXT NOT NULL REFERENCES quotes(id),
   approval_id        TEXT NOT NULL REFERENCES approvals(id),
-  status             TEXT NOT NULL CHECK (status IN ('pending', 'succeeded', 'failed_safe', 'ambiguous', 'blocked')),
+  status             TEXT NOT NULL CHECK (status IN ('pending', 'waiting_for_shopper', 'succeeded', 'failed_safe', 'ambiguous', 'blocked')),
   provider           TEXT NOT NULL,
   amount_cents       INTEGER NOT NULL CHECK (amount_cents >= 0),
   currency           TEXT NOT NULL,
@@ -54,11 +56,12 @@ CREATE TABLE IF NOT EXISTS payment_attempts (
 );
 
 -- Hard at-most-once payment invariant enforced at the database layer:
--- At most one active, succeeded, or ambiguous attempt may exist for a given quote.
+-- At most one active, paused-for-shopper, succeeded, or ambiguous attempt may exist per purchase_id
+-- (even across re-quotes of the same purchase intent).
 -- Only a verified 'failed_safe' or 'blocked' attempt (where no money moved) allows a retry.
-CREATE UNIQUE INDEX IF NOT EXISTS uq_payment_attempts_one_non_safe_per_quote
-  ON payment_attempts (quote_id)
-  WHERE status IN ('pending', 'succeeded', 'ambiguous');
+CREATE UNIQUE INDEX IF NOT EXISTS uq_payment_attempts_one_non_safe_per_purchase
+  ON payment_attempts (purchase_id)
+  WHERE status IN ('pending', 'waiting_for_shopper', 'succeeded', 'ambiguous');
 
 CREATE TABLE IF NOT EXISTS price_watches (
   id                   TEXT PRIMARY KEY,

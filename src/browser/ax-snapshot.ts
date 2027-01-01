@@ -18,6 +18,7 @@ export interface ProductMetadata {
   readonly priceCents?: Cents;
   readonly currency?: string;
   readonly availability?: string;
+  readonly shopifyDomain?: string;
   readonly platformHint: "shopify" | "woocommerce" | "bigcommerce" | "unknown";
 }
 
@@ -62,6 +63,7 @@ interface RawSnapshotResult {
   ldPriceRaw?: string;
   ldCurrency?: string;
   ldAvailability?: string;
+  shopifyDomain?: string;
   platformHint: "shopify" | "woocommerce" | "bigcommerce" | "unknown";
 }
 
@@ -278,6 +280,13 @@ const SNAPSHOT_EVAL_FN = `function(opts) {
     platformHint = "bigcommerce";
   }
 
+  var shopifyDomain;
+  try {
+    if (window.Shopify && typeof window.Shopify.shop === "string" && /\\.myshopify\\.com$/i.test(window.Shopify.shop.trim())) {
+      shopifyDomain = window.Shopify.shop.trim().toLowerCase();
+    }
+  } catch (e) {}
+
   return {
     elements: elements,
     preTickedCheckboxes: preTickedCheckboxes,
@@ -288,6 +297,7 @@ const SNAPSHOT_EVAL_FN = `function(opts) {
     ldPriceRaw: ldPriceRaw,
     ldCurrency: ldCurrency,
     ldAvailability: ldAvailability,
+    shopifyDomain: shopifyDomain,
     platformHint: platformHint
   };
 }`;
@@ -314,6 +324,7 @@ export async function captureCompactSnapshot(page: Page): Promise<CompactPageSna
     ...(parsedLdCents !== undefined ? { priceCents: parsedLdCents } : {}),
     ...(raw.ldCurrency ? { currency: raw.ldCurrency } : {}),
     ...(raw.ldAvailability ? { availability: raw.ldAvailability } : {}),
+    ...(raw.shopifyDomain ? { shopifyDomain: raw.shopifyDomain } : {}),
   };
 
   return {

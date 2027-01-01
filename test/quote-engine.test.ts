@@ -372,9 +372,35 @@ test("Money parsing, payment URL matching, and SSRF guard unit regressions (H1/H
     true,
   );
 
-  // SSRF guard blocks private/loopback/file URLs unless allowPrivateNetwork=true.
-  assert.throws(() => assertSafeProductUrl("http://127.0.0.1:8080/test", false));
-  assert.throws(() => assertSafeProductUrl("http://169.254.169.254/latest/meta-data/", false));
-  assert.throws(() => assertSafeProductUrl("file:///etc/passwd", false));
+  // SSRF guard blocks all private/loopback/CGNAT/IPv6-mapped/trailing-dot/file URLs (Issue #8).
+  for (const badUrl of [
+    "http://127.0.0.1:8080/test",
+    "http://127.0.0.2/test",
+    "http://0.0.0.0/test",
+    "http://localhost./test",
+    "http://[::ffff:10.0.0.1]/test",
+    "http://[fd00::1]/test",
+    "http://100.64.0.1/test",
+    "http://169.254.169.254/latest/meta-data/",
+    "file:///etc/passwd",
+  ]) {
+    assert.throws(() => assertSafeProductUrl(badUrl, false), `Expected SSRF block on ${badUrl}`);
+  }
   assert.doesNotThrow(() => assertSafeProductUrl("https://fellowproducts.com/products/carter-move-mug", false));
+});
+
+test("RealWebQuoteEngine refuses 127.0.0.2 without allowPrivateNetwork (Issue #8 end-to-end)", async () => {
+  const engine = new RealWebQuoteEngine({
+    ledger: new InMemoryLedgerStore(),
+    proxyRouter: new ProxyRouter(),
+  });
+  const res = await engine.runQuote({
+    tenantId: tenantId("test_user"),
+    productUrl: "http://127.0.0.2:9999/product",
+    shippingCountryCode: "US",
+  });
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.match(res.reason, /Refusing private\/internal IP/i);
+  }
 });

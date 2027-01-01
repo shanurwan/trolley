@@ -7,7 +7,7 @@ import { PaymentGate } from "../src/payment/gate.js";
 import { redactPaymentSecrets, type PaymentExecutionResult, type PaymentProvider } from "../src/payment/provider.js";
 import { ProxyRouter } from "../src/proxy/router.js";
 import { BasketSnapshotSchema, computeBasketHash, type Approval, type Quote } from "../src/types/checkout.js";
-import { approvalId, cents, quoteId, sessionId, tenantId } from "../src/types/money.js";
+import { approvalId, cents, purchaseId, quoteId, sessionId, tenantId, type PurchaseId } from "../src/types/money.js";
 
 function makeBasket(totalCents = 5400) {
   return BasketSnapshotSchema.parse({
@@ -33,16 +33,21 @@ function makeBasket(totalCents = 5400) {
   });
 }
 
-async function seedQuoteAndApproval(ledger: InMemoryLedgerStore, opts?: { expiresOffsetMs?: number; revoked?: boolean }) {
+async function seedQuoteAndApproval(
+  ledger: InMemoryLedgerStore,
+  opts?: { expiresOffsetMs?: number; revoked?: boolean; qid?: string; aid?: string; pid?: PurchaseId },
+) {
   const basket = makeBasket(5400);
   const now = new Date();
-  const qid = quoteId("qt_test_1");
-  const aid = approvalId("app_test_1");
+  const qid = quoteId(opts?.qid ?? "qt_test_1");
+  const pid = opts?.pid ?? purchaseId("pur_test_1");
+  const aid = approvalId(opts?.aid ?? "app_test_1");
   const tid = tenantId("user_wan");
   const hash = computeBasketHash(basket);
 
   const quote: Quote = {
     id: qid,
+    purchaseId: pid,
     tenantId: tid,
     productUrl: "https://roast.example/products/grinder",
     basket,
@@ -71,7 +76,7 @@ async function seedQuoteAndApproval(ledger: InMemoryLedgerStore, opts?: { expire
   };
   await ledger.saveApproval(approval);
 
-  return { basket, qid, aid };
+  return { basket, qid, pid, aid };
 }
 
 test("two concurrent workers racing on the same quoteId produce strictly ONE payment", async () => {
@@ -205,4 +210,78 @@ test("card redaction and explorer least-privilege invariants hold", () => {
   assert.doesNotThrow(() => assertExplorerLeastPrivilege(EXPLORER_ALLOWED_TOOLS));
   assert.throws(() => assertExplorerLeastPrivilege([...EXPLORER_ALLOWED_TOOLS, "card_fill_iframe"]));
   assert.throws(() => assertExplorerLeastPrivilege(["payment_submit"]));
+});
+
+test("after ambiguous payment, a NEW quoteId for the same purchaseId is still blocked (Issue #2)", async () => {
+  const ledger = new InMemoryLedgerStore();
+  const sharedPurchase = purchaseId("pur_shared_grinder");
+  const q1 = await seedQuoteAndApproval(ledger, { qid: "qt_1", aid: "app_1", pid: sharedPurchase });
+  const q2 = await seedQuoteAndApproval(ledger, { qid: "qt_2", aid: "app_2", pid: sharedPurchase });
+
+  let calls = 0;
+  const provider: PaymentProvider = {
+    name: "ambiguous-provider",
+    async execute() {
+      calls++;
+      return { outcome: "ambiguous", reason: "Network dropped after submit" };
+    },
+  };
+
+  const gate = new PaymentGate({ ledger, provider });
+
+  const r1 = await gate.execute({ quoteId: q1.qid, approvalId: q1.aid, liveBasket: q1.basket });
+  assert.equal(r1.ok, false);
+  assert.equal(r1.failureCode, "ambiguous_payment");
+
+  // Retrying with a BRAND NEW quote & approval for the same purchaseId MUST be refused.
+  const r2 = await gate.execute({ quoteId: q2.qid, approvalId: q2.aid, liveBasket: q2.basket });
+  assert.equal(r2.ok, false);
+  assert.equal(r2.failureCode, "duplicate_payment");
+  assert.equal(calls, 1);
+});
+
+test("handoff_required saves as waiting_for_shopper, blocks duplicate payments, and resumes cleanly (Issue #10)", async () => {
+  const ledger = new InMemoryLedgerStore();
+  const { basket, qid, aid } = await seedQuoteAndApproval(ledger);
+
+  let executeCalls = 0;
+  const provider: PaymentProvider = {
+    name: "3ds-provider",
+    async execute() {
+      executeCalls++;
+      return { outcome: "handoff_required", challengeType: "3ds", reason: "Bank requires 3-D Secure confirmation" };
+    },
+  };
+
+  const gate = new PaymentGate({ ledger, provider });
+
+  const paused = await gate.execute({ quoteId: qid, approvalId: aid, liveBasket: basket });
+  assert.equal(paused.ok, false);
+  assert.equal(paused.failureCode, "handoff_required");
+  assert.equal(paused.attempt?.status, "waiting_for_shopper");
+
+  // Trying to pay again while paused must NOT start a second payment.
+  const dup = await gate.execute({ quoteId: qid, approvalId: aid, liveBasket: basket });
+  assert.equal(dup.ok, false);
+  assert.equal(dup.failureCode, "duplicate_payment");
+  assert.equal(executeCalls, 1);
+
+  // Resuming that exact attempt completes it cleanly to 'succeeded'.
+  const resumed = await gate.resumeHandoff({
+    attemptId: paused.attempt!.id,
+    resolveHandoff: async () => ({ outcome: "succeeded", merchantOrderId: "ord_3ds_999" }),
+  });
+  assert.equal(resumed.ok, true);
+  if (resumed.ok) {
+    assert.equal(resumed.attempt.status, "succeeded");
+    assert.equal(resumed.attempt.merchantOrderId, "ord_3ds_999");
+  }
+
+  // Cannot resume an already-succeeded attempt.
+  const secondResume = await gate.resumeHandoff({
+    attemptId: paused.attempt!.id,
+    resolveHandoff: async () => ({ outcome: "succeeded", merchantOrderId: "should_not_run" }),
+  });
+  assert.equal(secondResume.ok, false);
+  assert.equal(secondResume.failureCode, "duplicate_payment");
 });

@@ -101,6 +101,29 @@ test("blocks non-HTTPS, punycode lookalike domains, and unexpected domain redire
     expectedMerchantDomain: "harbour-books.example",
   });
   assert.equal(stripeReport.passed, true);
+
+  // Issue #9: arbitrary *.myshopify.com redirect MUST be blocked unless it matches expectedShopifyDomain!
+  const spoofedShopify = {
+    ...makeCleanBasket(),
+    checkoutUrl: "https://someone-else.myshopify.com/checkout",
+  };
+  const spoofedReport = runGuards({
+    basket: spoofedShopify,
+    expectedMerchantDomain: "harbour-books.example",
+  });
+  assert.equal(spoofedReport.passed, false);
+  assert.ok(spoofedReport.blockedBy.some((f) => f.guardId === "scam-trust"));
+
+  const storeOwnedShopify = {
+    ...makeCleanBasket(),
+    checkoutUrl: "https://harbour-books.myshopify.com/checkout",
+  };
+  const ownedReport = runGuards({
+    basket: storeOwnedShopify,
+    expectedMerchantDomain: "harbour-books.example",
+    expectedShopifyDomain: "harbour-books.myshopify.com",
+  });
+  assert.equal(ownedReport.passed, true);
 });
 
 test("warns on drop-ship style extreme shipping surcharge (>60% of subtotal)", () => {
