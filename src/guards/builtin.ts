@@ -34,28 +34,30 @@ export const priceCapGuard: CheckoutGuard = {
       };
     }
 
-    const expectedTotal =
-      (basket.subtotalCents as number) +
-      (basket.shippingCents as number) +
-      (basket.taxCents as number) -
-      (basket.discountCents as number);
+    if (basket.shippingCents !== null && basket.taxCents !== null) {
+      const expectedTotal =
+        (basket.subtotalCents as number) +
+        (basket.shippingCents as number) +
+        (basket.taxCents as number) -
+        (basket.discountCents as number);
 
-    // Allow 1-cent rounding drift across tax engines, block hidden surprise surcharges.
-    if (Math.abs((basket.totalCents as number) - expectedTotal) > 1) {
-      return {
-        guardId: "price-cap",
-        verdict: "block",
-        failureCode: "price_changed",
-        reason: `Checkout total (${formatCents(basket.totalCents, basket.currency)}) does not match subtotal + shipping + tax - discount (${(expectedTotal / 100).toFixed(2)}). Possible hidden fee.`,
-        evidence: {
-          subtotalCents: basket.subtotalCents,
-          shippingCents: basket.shippingCents,
-          taxCents: basket.taxCents,
-          discountCents: basket.discountCents,
-          totalCents: basket.totalCents,
-          computedTotalCents: expectedTotal,
-        },
-      };
+      // Allow 1-unit rounding drift across tax engines, block hidden surprise surcharges.
+      if (Math.abs((basket.totalCents as number) - expectedTotal) > 1) {
+        return {
+          guardId: "price-cap",
+          verdict: "block",
+          failureCode: "price_changed",
+          reason: `Checkout total (${formatCents(basket.totalCents, basket.currency)}) does not match subtotal + shipping + tax - discount (${(expectedTotal / 100).toFixed(2)}). Possible hidden fee.`,
+          evidence: {
+            subtotalCents: basket.subtotalCents,
+            shippingCents: basket.shippingCents,
+            taxCents: basket.taxCents,
+            discountCents: basket.discountCents,
+            totalCents: basket.totalCents,
+            computedTotalCents: expectedTotal,
+          },
+        };
+      }
     }
 
     return {
@@ -191,8 +193,8 @@ export const scamTrustGuard: CheckoutGuard = {
 
     // Warn on extreme shipping/handling surcharge relative to subtotal (classic drop-ship scam pattern).
     const subtotal = basket.subtotalCents as number;
-    const shipping = basket.shippingCents as number;
-    if (subtotal > 0 && shipping / subtotal > 0.6) {
+    const shipping = basket.shippingCents !== null ? (basket.shippingCents as number) : 0;
+    if (subtotal > 0 && basket.shippingCents !== null && shipping / subtotal > 0.6) {
       return {
         guardId: "scam-trust",
         verdict: "warn",
@@ -265,9 +267,58 @@ export const itemQuantityGuard: CheckoutGuard = {
   },
 };
 
+/**
+ * Guard 5: Ensures a quote actually reached checkout with known shipping/tax before approval/payment.
+ * Prevents a product-page or cart-only quote (where shipping/tax are unknown) from looking landed.
+ */
+export const landedCheckoutGuard: CheckoutGuard = {
+  id: "landed-checkout",
+  description: "Blocks approval when the quote never reached checkout or shipping/tax are unknown.",
+  check({ basket }) {
+    if (basket.quoteStage !== "checkout") {
+      return {
+        guardId: "landed-checkout",
+        verdict: "block",
+        failureCode: "incomplete_quote",
+        reason: `Quote stopped at '${basket.quoteStage}' and never reached checkout; landed total is incomplete.`,
+        evidence: {
+          quoteStage: basket.quoteStage,
+          shippingCents: basket.shippingCents,
+          taxCents: basket.taxCents,
+        },
+      };
+    }
+
+    if (basket.shippingCents === null || basket.taxCents === null) {
+      const missing = [
+        ...(basket.shippingCents === null ? ["shipping"] : []),
+        ...(basket.taxCents === null ? ["tax"] : []),
+      ];
+      return {
+        guardId: "landed-checkout",
+        verdict: "block",
+        failureCode: "incomplete_quote",
+        reason: `Checkout quote is missing ${missing.join(" and ")} (unknown, not confirmed free).`,
+        evidence: {
+          quoteStage: basket.quoteStage,
+          shippingCents: basket.shippingCents,
+          taxCents: basket.taxCents,
+        },
+      };
+    }
+
+    return {
+      guardId: "landed-checkout",
+      verdict: "pass",
+      reason: "Quote reached checkout with known shipping and tax totals.",
+    };
+  },
+};
+
 export const BUILTIN_GUARDS: readonly CheckoutGuard[] = [
   priceCapGuard,
   subscriptionTrapGuard,
   scamTrustGuard,
   itemQuantityGuard,
+  landedCheckoutGuard,
 ];

@@ -12,6 +12,7 @@ import {
   type BasketSnapshot,
   type FailureCode,
   type Quote,
+  type QuoteStage,
   type RunTelemetry,
 } from "../types/checkout.js";
 import {
@@ -36,7 +37,7 @@ import { MemoryRecipeCache, type RecipeCache } from "./recipe-cache.js";
 
 export { assertSafeProductUrl, assertSafeUrlWithDns };
 
-export type QuoteStage = "checkout" | "cart" | "product_page";
+export type { QuoteStage };
 
 export interface ExplorerAction {
   readonly tool: "browser_click" | "browser_dismiss_popup" | "browser_escape_login_hijack";
@@ -322,8 +323,20 @@ export class RealWebQuoteEngine {
       const productSnapshot = await captureCompactSnapshot(page);
       const cachedRecipe = await this.recipes.get(expectedDomain);
 
+      let selectedVariant: string | undefined;
       if (req.variantHint) {
-        await this.trySelectVariant(page, req.variantHint);
+        const variantResult = await this.trySelectVariant(page, req.variantHint);
+        if (!variantResult.matched) {
+          return {
+            ok: false,
+            failureCode: "variant_not_found",
+            reason: `Requested variant "${req.variantHint}" was not found or could not be selected on ${expectedDomain}.`,
+            obstaclesHandled,
+            blockedPaymentRequests,
+            telemetry: buildTelemetry(),
+          };
+        }
+        selectedVariant = variantResult.selectedLabel;
       }
 
       if (!req.allowRecurring) {
@@ -425,7 +438,8 @@ export class RealWebQuoteEngine {
         finalSnapshot,
         fallbackDomain: expectedDomain,
         shippingCountryCode: leaseCountry,
-        ...(req.variantHint ? { variantHint: req.variantHint } : {}),
+        quoteStage,
+        ...(selectedVariant ? { selectedVariant } : {}),
       });
 
       // Refuse silent $0.00 quotes when price extraction completely failed.
@@ -578,31 +592,58 @@ export class RealWebQuoteEngine {
     return "ok";
   }
 
-  private async trySelectVariant(page: Page, variantHint: string): Promise<void> {
-    const regex = new RegExp(escapeRegex(variantHint), "i");
+  private async trySelectVariant(
+    page: Page,
+    variantHint: string,
+  ): Promise<{ matched: true; selectedLabel: string } | { matched: false }> {
+    const trimmed = variantHint.trim();
+    if (!trimmed) return { matched: false };
+    const exactRe = new RegExp(`^${escapeRegex(trimmed)}$`, "i");
+    const wordBoundaryRe = new RegExp(`(^|\\b)${escapeRegex(trimmed)}(\\b|$)`, "i");
 
-    // 1. Try <select> dropdowns properly via selectOption().
+    // 1. Try <select> dropdowns via selectOption() — exact match first, then word-boundary match.
     const selects = page.locator("select");
     const selectCount = await selects.count().catch(() => 0);
-    for (let i = 0; i < Math.min(selectCount, 6); i++) {
-      const sel = selects.nth(i);
-      if (!(await sel.isVisible().catch(() => false))) continue;
-      const optionLabels = await sel
-        .locator("option")
-        .allTextContents()
-        .catch(() => [] as string[]);
-      const matched = optionLabels.find((lbl) => regex.test(lbl));
-      if (matched) {
-        await sel.selectOption({ label: matched.trim() }).catch(() => {});
-        return;
+    for (const matcher of [exactRe, wordBoundaryRe]) {
+      for (let i = 0; i < Math.min(selectCount, 6); i++) {
+        const sel = selects.nth(i);
+        if (!(await sel.isVisible().catch(() => false))) continue;
+        const optionLabels = await sel
+          .locator("option")
+          .allTextContents()
+          .catch(() => [] as string[]);
+        const matched = optionLabels.find((lbl) => matcher.test(lbl.trim()));
+        if (matched) {
+          try {
+            await sel.selectOption({ label: matched.trim() });
+            return { matched: true, selectedLabel: matched.trim() };
+          } catch {
+            // Try next control.
+          }
+        }
       }
     }
 
-    // 2. Try clickable swatch/radio/button controls.
-    const btn = page.locator('button, label, [role="radio"]').filter({ hasText: regex }).first();
-    if ((await btn.count().catch(() => 0)) > 0) {
-      await btn.click({ timeout: 3000 }).catch(() => {});
+    // 2. Try clickable swatch/radio/button controls — exact match first, then word-boundary match.
+    for (const matcher of [exactRe, wordBoundaryRe]) {
+      const candidates = page.locator('button, label, [role="radio"]');
+      const count = await candidates.count().catch(() => 0);
+      for (let i = 0; i < Math.min(count, 60); i++) {
+        const el = candidates.nth(i);
+        if (!(await el.isVisible().catch(() => false))) continue;
+        const text = (await el.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
+        if (!matcher.test(text)) continue;
+        if (FORBIDDEN_CLICK_LABEL_PATTERN.test(text)) continue;
+        try {
+          await el.click({ timeout: 3000 });
+          return { matched: true, selectedLabel: text };
+        } catch {
+          // Try next match.
+        }
+      }
     }
+
+    return { matched: false };
   }
 
   private async preferOneTimeOption(page: Page, obstaclesHandled: string[]): Promise<void> {
@@ -677,52 +718,66 @@ export function extractBasketFromSnapshots(params: {
   finalSnapshot: CompactPageSnapshot;
   fallbackDomain: string;
   shippingCountryCode: string;
-  variantHint?: string;
+  quoteStage?: QuoteStage;
+  selectedVariant?: string;
 }): BasketSnapshot {
-  const { productSnapshot, finalSnapshot, fallbackDomain, shippingCountryCode, variantHint } = params;
-  const allLines = finalSnapshot.allVisibleLines.length > 0
-    ? finalSnapshot.allVisibleLines
-    : finalSnapshot.visiblePriceLines;
-
-  // Scan bottom-up so real checkout summary rows win over top-of-page promo/upsell banners.
-  const parsedSubtotal = findLabeledAmount(allLines, /\bsubtotal\b/i);
-  const parsedShipping = findLabeledAmount(allLines, /\b(shipping|delivery)\b/i, {
-    allowFreeWhenLabelAnchored: true,
-  });
-  const parsedTax = findLabeledAmount(allLines, /\b(estimated\s+tax|sales\s+tax|tax|vat|gst)\b/i);
-  const parsedDiscount = findLabeledAmount(allLines, /\b(discount|promo|savings)\b/i);
-  const parsedTotal =
-    findLabeledAmount(allLines, /\b(order\s+total|grand\s+total|estimated\s+total|total\s+due)\b/i) ??
-    findLabeledAmount(allLines, /\btotal\b/i, {
-      excludeLabelRegex: /\b(subtotal|total\s+savings|total\s+discount|total\s+tax|total\s+items)\b/i,
-    });
-
-  const fallbackPrice =
-    productSnapshot.productMetadata.priceCents ??
-    findAnyAmount(finalSnapshot.visiblePriceLines) ??
-    cents(0);
-
-  const subtotalCents = parsedSubtotal ?? fallbackPrice;
-  const shippingCents = parsedShipping ?? cents(0);
-  const taxCents = parsedTax ?? cents(0);
-  const discountCents = parsedDiscount ?? cents(0);
-  const totalCents =
-    parsedTotal ??
-    cents(
-      Math.max(
-        0,
-        (subtotalCents as number) +
-          (shippingCents as number) +
-          (taxCents as number) -
-          (discountCents as number),
-      ),
-    );
+  const { productSnapshot, finalSnapshot, fallbackDomain, shippingCountryCode, selectedVariant } = params;
+  const quoteStage = params.quoteStage ?? "checkout";
+  const allLines =
+    finalSnapshot.allVisibleLines.length > 0
+      ? finalSnapshot.allVisibleLines
+      : finalSnapshot.visiblePriceLines;
 
   // Prefer live checkout currency over product-page JSON-LD currency (handles geo currency switches).
   const currency =
     detectCurrencyFromLines(finalSnapshot.visiblePriceLines) ??
     productSnapshot.productMetadata.currency ??
     "USD";
+
+  // Scan bottom-up with label-anchored matching so promo banners ("Free shipping on orders over $49")
+  // are never mistaken for actual checkout shipping fees.
+  const parsedSubtotal = findLabeledAmount(allLines, /^(?:items?\s+)?subtotal\b/i, currency);
+  const parsedShipping = findLabeledAmount(allLines, /^(?:estimated\s+)?(shipping|delivery)\b/i, currency, {
+    allowFreeWhenLabelAnchored: true,
+    excludePromoBanners: true,
+  });
+  const parsedTax = findLabeledAmount(allLines, /^(?:estimated\s+|sales\s+)?(tax|vat|gst)\b/i, currency);
+  const parsedDiscount = findLabeledAmount(allLines, /^(?:promo\s+)?(discount|promo|savings)\b/i, currency);
+  const parsedTotal =
+    findLabeledAmount(allLines, /^(order\s+total|grand\s+total|estimated\s+total|total\s+due)\b/i, currency) ??
+    findLabeledAmount(allLines, /^total\b/i, currency, {
+      excludeLabelRegex: /\b(subtotal|total\s+savings|total\s+discount|total\s+tax|total\s+items)\b/i,
+    });
+
+  const fallbackPrice =
+    productSnapshot.productMetadata.priceCents ??
+    findAnyAmount(finalSnapshot.visiblePriceLines, currency) ??
+    cents(0);
+
+  const subtotalCents = parsedSubtotal ?? fallbackPrice;
+  // Keep shipping & tax as null when the store has not quoted them (distinct from $0 = confirmed free!).
+  const shippingCents = quoteStage === "checkout" ? (parsedShipping ?? null) : (parsedShipping ?? null);
+  const taxCents = quoteStage === "checkout" ? (parsedTax ?? null) : (parsedTax ?? null);
+  const discountCents = parsedDiscount ?? cents(0);
+
+  const totalCents =
+    parsedTotal ??
+    cents(
+      Math.max(
+        0,
+        (subtotalCents as number) +
+          (shippingCents !== null ? (shippingCents as number) : 0) +
+          (taxCents !== null ? (taxCents as number) : 0) -
+          (discountCents as number),
+      ),
+    );
+
+  const quantity = extractQuantityFromSnapshot(finalSnapshot);
+  const unitPriceCents =
+    quantity > 1
+      ? productSnapshot.productMetadata.priceCents ??
+        cents(Math.round((subtotalCents as number) / quantity))
+      : subtotalCents;
 
   const itemTitle =
     productSnapshot.productMetadata.title ||
@@ -743,9 +798,9 @@ export function extractBasketFromSnapshots(params: {
     items: [
       {
         title: itemTitle,
-        ...(variantHint ? { variant: variantHint } : {}),
-        quantity: 1,
-        unitPriceCents: subtotalCents,
+        ...(selectedVariant ? { variant: selectedVariant } : {}),
+        quantity,
+        unitPriceCents,
         recurring: false,
       },
     ],
@@ -754,51 +809,76 @@ export function extractBasketFromSnapshots(params: {
     taxCents,
     discountCents,
     totalCents,
+    quoteStage,
     shippingCountryCode,
     checkoutSummaryText: finalSnapshot.summaryText,
     preTickedCheckboxes: [...finalSnapshot.preTickedCheckboxes],
   });
 }
 
+export function extractQuantityFromSnapshot(snapshot: CompactPageSnapshot): number {
+  if (snapshot.detectedQuantity !== undefined && snapshot.detectedQuantity >= 1) {
+    return snapshot.detectedQuantity;
+  }
+  const lines = snapshot.allVisibleLines.length > 0 ? snapshot.allVisibleLines : snapshot.visiblePriceLines;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    const qtyLabel = line.match(/\b(?:quantity|qty)\s*[:×x]?\s*(\d{1,3})\b/i);
+    if (qtyLabel?.[1]) {
+      const n = Number(qtyLabel[1]);
+      if (Number.isInteger(n) && n >= 1) return n;
+    }
+    const prefixTimes = line.match(/^(\d{1,3})\s*[×x]\s+\S/i);
+    if (prefixTimes?.[1]) {
+      const n = Number(prefixTimes[1]);
+      if (Number.isInteger(n) && n >= 1) return n;
+    }
+  }
+  return 1;
+}
+
+const SHIPPING_PROMO_BANNER_RE =
+  /\b(orders?\s+(over|of|above)|free\s+shipping\s+(on|when|over|above|for)|minimum|qualify|spend\s+[$€£¥]|unlock\s+free)\b|[$€£¥]\d+\+/i;
+
 function findLabeledAmount(
   lines: readonly string[],
   labelRegex: RegExp,
-  opts?: { allowFreeWhenLabelAnchored?: boolean; excludeLabelRegex?: RegExp },
+  currency: string,
+  opts?: { allowFreeWhenLabelAnchored?: boolean; excludeLabelRegex?: RegExp; excludePromoBanners?: boolean },
 ): Cents | undefined {
-  // Scan bottom-up so the final checkout summary wins over top-of-page promo banners.
   for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]!;
+    const line = lines[i]!.trim();
+    if (opts?.excludePromoBanners && SHIPPING_PROMO_BANNER_RE.test(line)) continue;
     if (!labelRegex.test(line)) continue;
     if (opts?.excludeLabelRegex?.test(line)) continue;
 
-    // 1. Check for an explicit monetary amount on the same line FIRST (so "Order Total (Free shipping): $49" returns $49).
-    const sameLineAmount = parseMoneyFromString(line);
+    // 1. Check for an explicit monetary amount on the same line FIRST.
+    const sameLineAmount = parseMoneyFromString(line, currency);
     if (sameLineAmount !== undefined) return sameLineAmount;
 
     // 2. Check adjacent next line (handles multi-line rows like "Subtotal\n$49.00").
-    const nextLine = lines[i + 1];
+    const nextLine = lines[i + 1]?.trim();
     if (nextLine && nextLine.length < 40) {
-      const nextAmount = parseMoneyFromString(nextLine);
+      const nextAmount = parseMoneyFromString(nextLine, currency);
       if (nextAmount !== undefined) return nextAmount;
-      if (opts?.allowFreeWhenLabelAnchored && /^free$/i.test(nextLine.trim())) {
+      if (opts?.allowFreeWhenLabelAnchored && /^free$/i.test(nextLine)) {
         return cents(0);
       }
     }
 
-    // 3. Only treat "free" on same line as $0 when the line is specifically a shipping row (not "Free shipping over $75").
-    if (
-      opts?.allowFreeWhenLabelAnchored &&
-      /^(shipping|delivery)\s*:?\s*free\b/i.test(line.trim())
-    ) {
+    // 3. Treat "Shipping: Free" on same line as $0.
+    if (opts?.allowFreeWhenLabelAnchored && /^(?:estimated\s+)?(shipping|delivery)\s*:?\s*free\b/i.test(line)) {
       return cents(0);
     }
   }
   return undefined;
 }
 
-function findAnyAmount(lines: readonly string[]): Cents | undefined {
+function findAnyAmount(lines: readonly string[], currency: string): Cents | undefined {
   for (let i = lines.length - 1; i >= 0; i--) {
-    const amount = parseMoneyFromString(lines[i]!);
+    const line = lines[i]!;
+    if (SHIPPING_PROMO_BANNER_RE.test(line)) continue;
+    const amount = parseMoneyFromString(line, currency);
     if (amount !== undefined && (amount as number) > 0) return amount;
   }
   return undefined;
@@ -806,29 +886,46 @@ function findAnyAmount(lines: readonly string[]): Cents | undefined {
 
 /**
  * Parses prefixed or suffixed currency amounts safely:
- * "$49.00", "-$10.00", "RM 450.00", "C$49.00", "€49,99", "49.00 €", "49.00 USD".
+ * "$49.00", "-$10.00", "RM 450.00", "C$49.00", "€1.234", "€49,99", "¥5,000", "49.00 USD".
  * Uses strict word boundaries on letter currency codes so "CONFIRM20" never matches "RM20".
  */
-export function parseMoneyFromString(text: string): Cents | undefined {
+export function parseMoneyFromString(text: string, defaultCurrency?: string): Cents | undefined {
   const prefixMatch = text.match(
-    /(?:-?\s*)?(?:(?:C|A|S|HK|NZ|US)\$|[$€£]|(?:\b(?:USD|MYR|RM|CAD|AUD|SGD|HKD|EUR|GBP)\b))\s*-?(\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)/i,
+    /(?:-?\s*)?((?:C|A|S|HK|NZ|US)\$|[$€£¥]|(?:\b(?:USD|MYR|RM|CAD|AUD|SGD|HKD|EUR|GBP|JPY)\b))\s*-?(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)/i,
   );
-  if (prefixMatch?.[1]) {
-    return parseLocaleDecimalToCents(prefixMatch[1]);
+  if (prefixMatch?.[1] && prefixMatch[2]) {
+    const cur = inferCurrencyFromToken(prefixMatch[1]) ?? defaultCurrency ?? "USD";
+    return parseLocaleDecimalToCents(prefixMatch[2], cur);
   }
 
   const suffixMatch = text.match(
-    /\b(\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)\s*(?:[€£]|(?:USD|MYR|RM|CAD|AUD|SGD|HKD|EUR|GBP)\b)/i,
+    /\b(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)\s*([€£¥]|(?:USD|MYR|RM|CAD|AUD|SGD|HKD|EUR|GBP|JPY)\b)/i,
   );
-  if (suffixMatch?.[1]) {
-    return parseLocaleDecimalToCents(suffixMatch[1]);
+  if (suffixMatch?.[1] && suffixMatch[2]) {
+    const cur = inferCurrencyFromToken(suffixMatch[2]) ?? defaultCurrency ?? "USD";
+    return parseLocaleDecimalToCents(suffixMatch[1], cur);
   }
 
   return undefined;
 }
 
+function inferCurrencyFromToken(token: string): string | undefined {
+  const upper = token.trim().toUpperCase();
+  if (upper === "¥" || upper === "JPY") return "JPY";
+  if (upper === "€" || upper === "EUR") return "EUR";
+  if (upper === "£" || upper === "GBP") return "GBP";
+  if (upper === "RM" || upper === "MYR") return "MYR";
+  if (upper === "C$" || upper === "CAD") return "CAD";
+  if (upper === "A$" || upper === "AUD") return "AUD";
+  if (upper === "S$" || upper === "SGD") return "SGD";
+  if (upper === "HK$" || upper === "HKD") return "HKD";
+  if (upper === "$" || upper === "US$" || upper === "USD") return "USD";
+  return undefined;
+}
+
 function detectCurrencyFromLines(lines: readonly string[]): string | undefined {
   const joined = lines.join(" ");
+  if (/\bJPY\b|¥\s*\d/i.test(joined)) return "JPY";
   if (/\bMYR\b|\bRM\s*\d/i.test(joined)) return "MYR";
   if (/\bCAD\b|C\$\s*\d/i.test(joined)) return "CAD";
   if (/\bAUD\b|A\$\s*\d/i.test(joined)) return "AUD";
