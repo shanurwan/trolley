@@ -4,6 +4,7 @@ export * from "./ledger/store.js";
 export * from "./ledger/memory.js";
 export * from "./ledger/postgres.js";
 export * from "./proxy/router.js";
+export * from "./proxy/benchmark.js";
 export * from "./guards/types.js";
 export * from "./guards/builtin.js";
 export * from "./guards/runner.js";
