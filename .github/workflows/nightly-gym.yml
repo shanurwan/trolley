@@ -1,0 +1,21 @@
+name: Nightly Checkout Benchmark Gym
+
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+jobs:
+  gym:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci
+      - name: Run deterministic invariant & guard suite
+        run: npm test
+      - name: Note
+        run: echo "Milestone 1-4 will plug real-store Playwright quotes, proxy A/B metrics, and live Stripe Test Mode checkouts into this nightly gym."

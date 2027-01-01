@@ -1,0 +1,102 @@
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+import { runGuards } from "../guards/runner.js";
+import { InMemoryLedgerStore } from "../ledger/memory.js";
+import { BasketSnapshotSchema } from "../types/checkout.js";
+import { cents, quoteId, watchId } from "../types/money.js";
+import { evaluatePriceObservation } from "../watchers/price-watcher.js";
+
+export function createTrolleyMcpServer() {
+  const ledger = new InMemoryLedgerStore();
+
+  const server = new McpServer({
+    name: "trolley",
+    version: "0.1.0",
+  });
+
+  server.tool(
+    "trolley_check_guards",
+    "Run Trolley's deterministic checkout guards (price cap, hidden subscriptions, scam/domain trust) against a basket snapshot.",
+    {
+      basket: BasketSnapshotSchema,
+      maxTotalCents: z.number().int().nonnegative().optional(),
+      expectedMerchantDomain: z.string().optional(),
+      allowRecurring: z.boolean().optional(),
+    },
+    async (args) => {
+      const report = runGuards({
+        basket: args.basket,
+        ...(args.maxTotalCents !== undefined ? { maxTotalCents: cents(args.maxTotalCents) } : {}),
+        ...(args.expectedMerchantDomain !== undefined
+          ? { expectedMerchantDomain: args.expectedMerchantDomain }
+          : {}),
+        ...(args.allowRecurring !== undefined ? { allowRecurring: args.allowRecurring } : {}),
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(report, null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    "trolley_watch_evaluate",
+    "Evaluate whether a product observation is a true landed-price drop or a fake discount with inflated shipping.",
+    {
+      productUrl: z.string().url(),
+      currency: z.string().length(3),
+      baselineLandedCents: z.number().int().nonnegative(),
+      baselineShippingCents: z.number().int().nonnegative(),
+      targetLandedCents: z.number().int().positive(),
+      subtotalCents: z.number().int().nonnegative(),
+      shippingCents: z.number().int().nonnegative(),
+      taxCents: z.number().int().nonnegative(),
+      discountCents: z.number().int().nonnegative(),
+    },
+    async (args) => {
+      const verdict = evaluatePriceObservation(
+        {
+          id: watchId("watch_mcp"),
+          productUrl: args.productUrl,
+          currency: args.currency,
+          baselineLandedCents: cents(args.baselineLandedCents),
+          baselineShippingCents: cents(args.baselineShippingCents),
+          targetLandedCents: cents(args.targetLandedCents),
+        },
+        {
+          observedAt: new Date(),
+          currency: args.currency,
+          subtotalCents: cents(args.subtotalCents),
+          shippingCents: cents(args.shippingCents),
+          taxCents: cents(args.taxCents),
+          discountCents: cents(args.discountCents),
+        },
+      );
+      return {
+        content: [{ type: "text", text: JSON.stringify(verdict, null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    "trolley_order_status",
+    "Read payment attempts recorded in the ledger for a quoteId. Never triggers a payment.",
+    {
+      quoteId: z.string().min(1),
+    },
+    async (args) => {
+      const attempts = await ledger.listPaymentAttempts(quoteId(args.quoteId));
+      return {
+        content: [{ type: "text", text: JSON.stringify({ quoteId: args.quoteId, attempts }, null, 2) }],
+      };
+    },
+  );
+
+  return server;
+}
+
+if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("server.ts")) {
+  const server = createTrolleyMcpServer();
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}

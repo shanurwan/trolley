@@ -1,0 +1,175 @@
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import {
+  CentsSchema,
+  type ApprovalId,
+  type AttemptId,
+  type Cents,
+  type Millis,
+  type QuoteId,
+  type TenantId,
+} from "./money.js";
+
+export const FailureCodeSchema = z.enum([
+  "ip_blocked",
+  "challenge_required",
+  "geo_mismatch",
+  "selector_drift",
+  "price_changed",
+  "subscription_trap",
+  "scam_risk",
+  "out_of_stock",
+  "approval_invalid",
+  "duplicate_payment",
+  "ambiguous_payment",
+  "provider_declined",
+]);
+
+export type FailureCode = z.infer<typeof FailureCodeSchema>;
+
+export const LineItemSchema = z.object({
+  title: z.string().min(1),
+  variant: z.string().optional(),
+  quantity: z.number().int().positive(),
+  unitPriceCents: CentsSchema,
+  recurring: z.boolean().default(false),
+  recurringInterval: z.string().optional(),
+});
+
+export type LineItem = z.infer<typeof LineItemSchema>;
+
+export const ShippingAddressSchema = z.object({
+  fullName: z.string().min(1),
+  line1: z.string().min(1),
+  city: z.string().min(1),
+  region: z.string().optional(),
+  postalCode: z.string().min(1),
+  countryCode: z.string().length(2).transform((c) => c.toUpperCase()),
+});
+
+export type ShippingAddress = z.infer<typeof ShippingAddressSchema>;
+
+export const BasketSnapshotSchema = z.object({
+  merchantDomain: z.string().min(1),
+  checkoutUrl: z.string().url(),
+  currency: z.string().length(3).transform((c) => c.toUpperCase()),
+  items: z.array(LineItemSchema).min(1),
+  subtotalCents: CentsSchema,
+  shippingCents: CentsSchema,
+  taxCents: CentsSchema,
+  discountCents: CentsSchema,
+  totalCents: CentsSchema,
+  shippingCountryCode: z.string().length(2).transform((c) => c.toUpperCase()),
+  /** Visible checkout summary text near total/items for deterministic dark-pattern checks. */
+  checkoutSummaryText: z.string().default(""),
+  /** Any pre-ticked checkboxes found on checkout (label text). */
+  preTickedCheckboxes: z.array(z.string()).default([]),
+});
+
+export type BasketSnapshot = z.infer<typeof BasketSnapshotSchema>;
+
+export interface GuardFinding {
+  readonly guardId: string;
+  readonly verdict: "pass" | "warn" | "block";
+  readonly failureCode?: FailureCode;
+  readonly reason: string;
+  readonly evidence?: Record<string, unknown>;
+}
+
+export interface GuardReport {
+  readonly passed: boolean;
+  readonly blockedBy: readonly GuardFinding[];
+  readonly warnings: readonly GuardFinding[];
+  readonly findings: readonly GuardFinding[];
+}
+
+export interface Quote {
+  readonly id: QuoteId;
+  readonly tenantId: TenantId;
+  readonly productUrl: string;
+  readonly basket: BasketSnapshot;
+  readonly basketHash: string;
+  readonly guardReport: GuardReport;
+  readonly expiresAt: Date;
+  readonly createdAt: Date;
+}
+
+export interface Approval {
+  readonly id: ApprovalId;
+  readonly tenantId: TenantId;
+  readonly quoteId: QuoteId;
+  readonly basketHash: string;
+  readonly maxTotalCents: Cents;
+  readonly expectedCurrency: string;
+  readonly expectedItemTitle: string;
+  readonly expectedQuantity: number;
+  readonly allowRecurring: boolean;
+  readonly approvedBy: string;
+  readonly channel: "cli" | "web" | "mcp" | "telegram" | "sms";
+  readonly expiresAt: Date;
+  readonly revokedAt?: Date;
+  readonly createdAt: Date;
+}
+
+export type PaymentAttemptStatus =
+  | "pending"
+  | "succeeded"
+  | "failed_safe"
+  | "ambiguous"
+  | "blocked";
+
+export interface RunTelemetry {
+  readonly proxyTier: "direct" | "isp" | "residential";
+  readonly proxyCountry?: string;
+  readonly proxyBytesIn: number;
+  readonly proxyBytesOut: number;
+  readonly proxyCostUsd: number;
+  readonly llmCalls: number;
+  readonly llmCostUsd: number;
+  readonly durationMs: Millis;
+}
+
+export interface PaymentAttempt {
+  readonly id: AttemptId;
+  readonly tenantId: TenantId;
+  readonly quoteId: QuoteId;
+  readonly approvalId: ApprovalId;
+  readonly status: PaymentAttemptStatus;
+  readonly provider: string;
+  readonly amountCents: Cents;
+  readonly currency: string;
+  readonly merchantOrderId?: string;
+  readonly failureCode?: FailureCode;
+  readonly errorMessage?: string;
+  readonly telemetry?: RunTelemetry;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+}
+
+/**
+ * Deterministic SHA-256 hash over every economically meaningful field of a basket.
+ * Any drift in merchant, item, quantity, recurring flag, currency, shipping country,
+ * or total produces a different hash and invalidates a prior human approval.
+ */
+export function computeBasketHash(basket: BasketSnapshot): string {
+  const canonical = {
+    merchantDomain: basket.merchantDomain.toLowerCase(),
+    currency: basket.currency.toUpperCase(),
+    shippingCountryCode: basket.shippingCountryCode.toUpperCase(),
+    subtotalCents: basket.subtotalCents,
+    shippingCents: basket.shippingCents,
+    taxCents: basket.taxCents,
+    discountCents: basket.discountCents,
+    totalCents: basket.totalCents,
+    items: basket.items.map((item) => ({
+      title: item.title.trim().toLowerCase(),
+      variant: item.variant?.trim().toLowerCase() ?? null,
+      quantity: item.quantity,
+      unitPriceCents: item.unitPriceCents,
+      recurring: item.recurring,
+      recurringInterval: item.recurringInterval?.trim().toLowerCase() ?? null,
+    })),
+  };
+
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}

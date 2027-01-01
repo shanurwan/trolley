@@ -1,0 +1,37 @@
+{
+  "name": "trolley",
+  "version": "0.1.0",
+  "description": "Open-source personal shopping agent: real landed quotes, scam & dark-pattern guards, discount watcher, and code-gated checkout.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "bin": {
+    "trolley": "./dist/src/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "tsx --test test/*.test.ts",
+    "cli": "tsx src/cli.ts",
+    "mcp": "tsx src/mcp/server.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.1.0",
+    "@mastra/core": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "pg": "^8.16.0",
+    "playwright": "1.57.0",
+    "redis": "^5.0.0",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/pg": "^8.15.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.8.0"
+  }
+}
