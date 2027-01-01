@@ -20,6 +20,8 @@ export const FailureCodeSchema = z.enum([
   "subscription_trap",
   "scam_risk",
   "out_of_stock",
+  "variant_not_found",
+  "incomplete_quote",
   "approval_invalid",
   "duplicate_payment",
   "ambiguous_payment",
@@ -50,16 +52,22 @@ export const ShippingAddressSchema = z.object({
 
 export type ShippingAddress = z.infer<typeof ShippingAddressSchema>;
 
+export const QuoteStageSchema = z.enum(["checkout", "cart", "product_page"]);
+export type QuoteStage = z.infer<typeof QuoteStageSchema>;
+
 export const BasketSnapshotSchema = z.object({
   merchantDomain: z.string().min(1),
   checkoutUrl: z.string().url(),
   currency: z.string().length(3).transform((c) => c.toUpperCase()),
   items: z.array(LineItemSchema).min(1),
   subtotalCents: CentsSchema,
-  shippingCents: CentsSchema,
-  taxCents: CentsSchema,
+  /** null means the store has not quoted shipping yet (distinct from 0 = explicitly free). */
+  shippingCents: CentsSchema.nullable(),
+  /** null means the store has not quoted tax yet (distinct from 0 = explicitly $0 tax). */
+  taxCents: CentsSchema.nullable(),
   discountCents: CentsSchema,
   totalCents: CentsSchema,
+  quoteStage: QuoteStageSchema.default("checkout"),
   shippingCountryCode: z.string().length(2).transform((c) => c.toUpperCase()),
   /** Visible checkout summary text near total/items for deterministic dark-pattern checks. */
   checkoutSummaryText: z.string().default(""),
@@ -165,6 +173,7 @@ export function computeBasketHash(basket: BasketSnapshot): string {
     taxCents: basket.taxCents,
     discountCents: basket.discountCents,
     totalCents: basket.totalCents,
+    quoteStage: basket.quoteStage,
     items: basket.items.map((item) => ({
       title: item.title.trim().toLowerCase(),
       variant: item.variant?.trim().toLowerCase() ?? null,

@@ -3,7 +3,11 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
 import { chromium } from "playwright";
-import { captureCompactSnapshot, parseLocaleDecimalToCents } from "../src/browser/ax-snapshot.js";
+import {
+  captureCompactSnapshot,
+  parseJsonLdPriceToCents,
+  parseLocaleDecimalToCents,
+} from "../src/browser/ax-snapshot.js";
 import {
   assertSafeProductUrl,
   isPaymentSubmitRequest,
@@ -12,7 +16,7 @@ import {
 } from "../src/browser/quote-engine.js";
 import { InMemoryLedgerStore } from "../src/ledger/memory.js";
 import { ProxyRouter } from "../src/proxy/router.js";
-import { cents, tenantId } from "../src/types/money.js";
+import { cents, formatCents, tenantId } from "../src/types/money.js";
 
 function startTestStore(): Promise<{
   server: Server;
@@ -166,6 +170,67 @@ function startTestStore(): Promise<{
 
     if (url === "/no-price") {
       res.end(`<!doctype html><html><head><title>Empty Store</title></head><body><h1>Coming Soon</h1></body></html>`);
+      return;
+    }
+
+    if (url === "/shipping-banner-only") {
+      // Issue #3 & #4 repro: $49 product page with no checkout button and "Free shipping on orders over $49".
+      res.end(`<!doctype html>
+      <html>
+      <head><title>Earbuds</title></head>
+      <body>
+        <h1>Dime 3 Earbuds</h1>
+        <p>$49.00</p>
+        <footer>Free shipping on orders over $49</footer>
+      </body>
+      </html>`);
+      return;
+    }
+
+    if (url === "/euro-expensive") {
+      // Issue #5 repro: European thousands dot €1.234 product.
+      res.end(`<!doctype html>
+      <html>
+      <head><title>Espresso Machine</title></head>
+      <body>
+        <h1>Espresso Machine</h1>
+        <p>€1.234</p>
+      </body>
+      </html>`);
+      return;
+    }
+
+    if (url === "/qty-two-checkout") {
+      // Issue #7 repro: Checkout shows Quantity: 2 and Subtotal: $60.00 for a $30.00 product.
+      res.end(`<!doctype html>
+      <html>
+      <head>
+        <title>Coffee Beans</title>
+        <script type="application/ld+json">
+          {"@context":"https://schema.org","@type":"Product","name":"Coffee Beans","offers":{"@type":"Offer","price":"30.00","priceCurrency":"USD"}}
+        </script>
+      </head>
+      <body>
+        <h1>Coffee Beans</h1>
+        <button name="add" onclick="window.location.href='/qty-two-pay'">Add to Cart</button>
+      </body>
+      </html>`);
+      return;
+    }
+
+    if (url === "/qty-two-pay") {
+      res.end(`<!doctype html>
+      <html>
+      <head><title>Checkout</title></head>
+      <body>
+        <h1>Checkout</h1>
+        <p>Coffee Beans — Quantity: 2</p>
+        <p>Subtotal: $60.00</p>
+        <p>Shipping: Free</p>
+        <p>Tax: $0.00</p>
+        <p>Order Total: $60.00</p>
+      </body>
+      </html>`);
       return;
     }
 
@@ -337,12 +402,17 @@ test("captureCompactSnapshot strips password, card inputs, textareas, and visibl
 });
 
 test("Money parsing, payment URL matching, and SSRF guard unit regressions (H1/H4/M1)", () => {
-  // Word-boundary RM fix: CONFIRM20 must NOT match as RM20!
+  // Word-boundary RM fix + European thousands dot + JPY zero-decimal (H4 + Issue #5).
   assert.equal(parseMoneyFromString("Promo CONFIRM20 — Discount: -$10.00"), 1000);
   assert.equal(parseMoneyFromString("Order #FORM123 Total: $49.00"), 4900);
   assert.equal(parseMoneyFromString("Total: RM 450.00"), 45000);
   assert.equal(parseMoneyFromString("€49,99"), 4999);
+  assert.equal(parseMoneyFromString("€1.234"), 123400);
   assert.equal(parseMoneyFromString("€1.234,56"), 123456);
+  assert.equal(parseMoneyFromString("¥5000"), 5000);
+  assert.equal(parseMoneyFromString("¥5,000"), 5000);
+  assert.equal(formatCents(cents(5000), "JPY"), "¥5,000");
+  assert.equal(parseJsonLdPriceToCents("1.234", "EUR"), 123);
   assert.equal(parseMoneyFromString("49.00 USD"), 4900);
   assert.equal(parseLocaleDecimalToCents("5.5"), 550);
 
@@ -402,5 +472,125 @@ test("RealWebQuoteEngine refuses 127.0.0.2 without allowPrivateNetwork (Issue #8
   assert.equal(res.ok, false);
   if (!res.ok) {
     assert.match(res.reason, /Refusing private\/internal IP/i);
+  }
+});
+
+test("Free-shipping banner is NOT added as a shipping charge, and product_page quotes mark shipping/tax null & block approval (Issues #3 & #4)", async () => {
+  const { server, baseUrl } = await startTestStore();
+  try {
+    const engine = new RealWebQuoteEngine({
+      ledger: new InMemoryLedgerStore(),
+      proxyRouter: new ProxyRouter(),
+    });
+
+    const res = await engine.runQuote({
+      tenantId: tenantId("test_user"),
+      productUrl: `${baseUrl}/shipping-banner-only`,
+      shippingCountryCode: "US",
+      maxTotalCents: cents(5500),
+      allowPrivateNetwork: true,
+    });
+
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.quoteStage, "product_page");
+    assert.equal(res.quote.basket.subtotalCents, 4900);
+    assert.equal(res.quote.basket.shippingCents, null);
+    assert.equal(res.quote.basket.taxCents, null);
+    assert.equal(res.quote.basket.totalCents, 4900);
+    // Incomplete product-page quote MUST NOT pass guards as a landed total!
+    assert.equal(res.quote.guardReport.passed, false);
+    assert.ok(res.quote.guardReport.blockedBy.some((b) => b.guardId === "landed-checkout"));
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("European €1.234 product is parsed as 123400 cents and blocked by €50 cap (Issue #5)", async () => {
+  const { server, baseUrl } = await startTestStore();
+  try {
+    const engine = new RealWebQuoteEngine({
+      ledger: new InMemoryLedgerStore(),
+      proxyRouter: new ProxyRouter(),
+    });
+
+    const res = await engine.runQuote({
+      tenantId: tenantId("test_user"),
+      productUrl: `${baseUrl}/euro-expensive`,
+      shippingCountryCode: "DE",
+      maxTotalCents: cents(5000),
+      allowPrivateNetwork: true,
+    });
+
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.quote.basket.currency, "EUR");
+    assert.equal(res.quote.basket.totalCents, 123400);
+    assert.ok(res.quote.guardReport.blockedBy.some((b) => b.guardId === "price-cap"));
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("Unmatched variantHint fails with variant_not_found instead of copying fake variant; 'S' does not match 'Stone Blue' (Issue #6)", async () => {
+  const { server, baseUrl } = await startTestStore();
+  try {
+    const engine = new RealWebQuoteEngine({
+      ledger: new InMemoryLedgerStore(),
+      proxyRouter: new ProxyRouter(),
+    });
+
+    const missing = await engine.runQuote({
+      tenantId: tenantId("test_user"),
+      productUrl: `${baseUrl}/shipping-banner-only`,
+      shippingCountryCode: "US",
+      variantHint: "Purple XXL",
+      allowPrivateNetwork: true,
+    });
+    assert.equal(missing.ok, false);
+    if (!missing.ok) assert.equal(missing.failureCode, "variant_not_found");
+
+    const singleLetter = await engine.runQuote({
+      tenantId: tenantId("test_user"),
+      productUrl: `${baseUrl}/product`,
+      shippingCountryCode: "US",
+      variantHint: "S",
+      allowPrivateNetwork: true,
+    });
+    assert.equal(singleLetter.ok, false);
+    if (!singleLetter.ok) assert.equal(singleLetter.failureCode, "variant_not_found");
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("Checkout quantity 2 at $60 subtotal for $30 item reports quantity 2 and unitPriceCents 3000 (Issue #7)", async () => {
+  const { server, baseUrl } = await startTestStore();
+  try {
+    const engine = new RealWebQuoteEngine({
+      ledger: new InMemoryLedgerStore(),
+      proxyRouter: new ProxyRouter(),
+    });
+
+    const res = await engine.runQuote({
+      tenantId: tenantId("test_user"),
+      productUrl: `${baseUrl}/qty-two-checkout`,
+      shippingCountryCode: "US",
+      allowPrivateNetwork: true,
+    });
+
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.quote.basket.items[0]?.quantity, 2);
+    assert.equal(res.quote.basket.items[0]?.unitPriceCents, 3000);
+    assert.equal(res.quote.basket.subtotalCents, 6000);
+    assert.equal(res.quote.basket.shippingCents, 0);
+    assert.equal(res.quote.basket.taxCents, 0);
+  } finally {
+    server.closeAllConnections();
+    server.close();
   }
 });

@@ -1,6 +1,6 @@
 import type { Page } from "playwright";
 import { redactPaymentSecrets } from "../payment/provider.js";
-import { dollarsToCents, type Cents } from "../types/money.js";
+import { cents, dollarsToCents, isZeroDecimalCurrency, type Cents } from "../types/money.js";
 
 export interface IndexedElement {
   readonly index: number;
@@ -30,6 +30,8 @@ export interface CompactPageSnapshot {
   readonly visiblePriceLines: readonly string[];
   /** Ordered visible text lines (redacted) for multi-line label -> price pairing. */
   readonly allVisibleLines: readonly string[];
+  /** Quantity detected from visible quantity inputs (if present on cart/checkout). */
+  readonly detectedQuantity?: number;
   readonly summaryText: string;
   readonly productMetadata: ProductMetadata;
 }
@@ -58,6 +60,7 @@ interface RawSnapshotResult {
   preTickedCheckboxes: string[];
   visiblePriceLines: string[];
   allVisibleLines: string[];
+  detectedQuantity?: number;
   summaryText: string;
   ldTitle?: string;
   ldPriceRaw?: string;
@@ -211,7 +214,7 @@ const SNAPSHOT_EVAL_FN = `function(opts) {
     }
   }
 
-  var PRICE_OR_TERMS_RE = /(\\$|€|£|\\bUSD\\b|\\bMYR\\b|\\bRM\\b|\\bCAD\\b|\\bAUD\\b|\\bEUR\\b|\\bGBP\\b|subtotal|shipping|delivery|tax|vat|gst|discount|promo|total|every\\s+\\d+\\s+(day|week|month)|per\\s+(month|week|year)|\\/mo\\b|\\/yr\\b|each\\s+(month|week)|recurring|membership|subscribe|auto[\\s-]?renew)/i;
+  var PRICE_OR_TERMS_RE = /(\\$|€|£|¥|\\bUSD\\b|\\bMYR\\b|\\bRM\\b|\\bCAD\\b|\\bAUD\\b|\\bEUR\\b|\\bGBP\\b|\\bJPY\\b|subtotal|shipping|delivery|tax|vat|gst|discount|promo|total|quantity|qty|every\\s+\\d+\\s+(day|week|month)|per\\s+(month|week|year)|\\/mo\\b|\\/yr\\b|each\\s+(month|week)|recurring|membership|subscribe|auto[\\s-]?renew)/i;
   var RECURRING_RE = /every\\s+\\d+\\s+(day|week|month)|per\\s+(month|week|year)|\\/mo\\b|each\\s+(month|week)|recurring|membership|subscribe|auto[\\s-]?renew/i;
 
   var matchedLines = [];
@@ -287,11 +290,26 @@ const SNAPSHOT_EVAL_FN = `function(opts) {
     }
   } catch (e) {}
 
+  var detectedQuantity;
+  for (var qi = 0; qi < allNodes.length; qi++) {
+    var qNode = allNodes[qi];
+    if (qNode.tagName !== "INPUT" || !isVisible(qNode)) continue;
+    var qMeta = (qNode.name || "") + " " + (qNode.id || "") + " " + (qNode.getAttribute("aria-label") || "");
+    if (/\\b(qty|quantity)\\b/i.test(qMeta)) {
+      var qVal = parseInt(qNode.value || "", 10);
+      if (Number.isInteger(qVal) && qVal >= 1 && qVal <= 999) {
+        detectedQuantity = qVal;
+        break;
+      }
+    }
+  }
+
   return {
     elements: elements,
     preTickedCheckboxes: preTickedCheckboxes,
     visiblePriceLines: visiblePriceLines,
     allVisibleLines: allVisibleLines.slice(-200),
+    detectedQuantity: detectedQuantity,
     summaryText: summaryText,
     ldTitle: ldTitle,
     ldPriceRaw: ldPriceRaw,
@@ -317,7 +335,9 @@ export async function captureCompactSnapshot(page: Page): Promise<CompactPageSna
   };
   const raw = (await page.evaluate(`(${SNAPSHOT_EVAL_FN})(${JSON.stringify(args)})`)) as RawSnapshotResult;
 
-  const parsedLdCents = raw.ldPriceRaw ? parseLocaleDecimalToCents(raw.ldPriceRaw) : undefined;
+  const parsedLdCents = raw.ldPriceRaw
+    ? parseJsonLdPriceToCents(raw.ldPriceRaw, raw.ldCurrency)
+    : undefined;
   const productMetadata: ProductMetadata = {
     platformHint: raw.platformHint,
     ...(raw.ldTitle ? { title: scrubSensitive(raw.ldTitle) } : {}),
@@ -334,16 +354,43 @@ export async function captureCompactSnapshot(page: Page): Promise<CompactPageSna
     preTickedCheckboxes: raw.preTickedCheckboxes.map(scrubSensitive),
     visiblePriceLines: raw.visiblePriceLines.map(scrubSensitive),
     allVisibleLines: raw.allVisibleLines.map(scrubSensitive),
+    ...(raw.detectedQuantity !== undefined ? { detectedQuantity: raw.detectedQuantity } : {}),
     summaryText: scrubSensitive(raw.summaryText),
     productMetadata,
   };
 }
 
 /**
- * Parses locale-formatted decimals cleanly:
- * "49.99" -> 4999, "49,99" -> 4999, "1,234.56" -> 123456, "1.234,56" -> 123456, "5.5" -> 550.
+ * Parses Schema.org JSON-LD prices where "." is ALWAYS the decimal separator (never thousands).
  */
-export function parseLocaleDecimalToCents(raw: string): Cents | undefined {
+export function parseJsonLdPriceToCents(raw: string, currency = "USD"): Cents | undefined {
+  const cleaned = raw.replace(/[^0-9.,]/g, "").trim();
+  if (!cleaned) return undefined;
+
+  let normalized = cleaned;
+  const lastComma = cleaned.lastIndexOf(",");
+  const lastDot = cleaned.lastIndexOf(".");
+  if (lastComma > -1 && lastDot > -1) {
+    normalized = lastComma > lastDot ? cleaned.replaceAll(".", "").replace(",", ".") : cleaned.replaceAll(",", "");
+  } else if (lastComma > -1) {
+    const decimals = cleaned.length - lastComma - 1;
+    normalized = decimals === 1 || decimals === 2 ? cleaned.replace(",", ".") : cleaned.replaceAll(",", "");
+  }
+
+  const num = Number(normalized);
+  if (!Number.isFinite(num) || num < 0) return undefined;
+  return isZeroDecimalCurrency(currency) ? cents(Math.round(num)) : dollarsToCents(num);
+}
+
+/**
+ * Parses visible storefront prices cleanly across US, European, and zero-decimal locales:
+ * - "49.99" -> 4999, "49,99" -> 4999
+ * - "1,234.56" -> 123456, "1.234,56" -> 123456
+ * - "1.234" (lone dot + 3 digits = European thousands!) -> 123400 (or 1234 for JPY)
+ * - "5.5" -> 550
+ * - "5000" (JPY) -> 5000
+ */
+export function parseLocaleDecimalToCents(raw: string, currency = "USD"): Cents | undefined {
   const cleaned = raw.replace(/[^0-9.,]/g, "").trim();
   if (!cleaned) return undefined;
 
@@ -361,11 +408,20 @@ export function parseLocaleDecimalToCents(raw: string): Cents | undefined {
     const decimals = cleaned.length - lastComma - 1;
     normalized =
       decimals === 1 || decimals === 2 ? cleaned.replace(",", ".") : cleaned.replaceAll(",", "");
+  } else if (lastDot > -1) {
+    // Handle European thousands separator: "1.234" or "1.234.567" (every group after a dot has 3 digits).
+    const parts = cleaned.split(".");
+    const isThousandsGrouped =
+      parts.length >= 2 &&
+      parts[0]!.length >= 1 &&
+      parts[0]!.length <= 3 &&
+      parts.slice(1).every((p) => p.length === 3);
+    normalized = isThousandsGrouped ? parts.join("") : cleaned;
   }
 
   const num = Number(normalized);
   if (!Number.isFinite(num) || num < 0) return undefined;
-  return dollarsToCents(num);
+  return isZeroDecimalCurrency(currency) ? cents(Math.round(num)) : dollarsToCents(num);
 }
 
 /**

@@ -39,11 +39,26 @@ export function subCents(a: Cents, b: Cents): Cents {
   return cents(diff);
 }
 
+const ZERO_DECIMAL_CURRENCIES = new Set(["JPY", "KRW", "VND"]);
+
+export function isZeroDecimalCurrency(currency: string): boolean {
+  return ZERO_DECIMAL_CURRENCIES.has(currency.toUpperCase());
+}
+
 export function formatCents(amount: Cents, currency = "USD"): string {
+  const code = currency.toUpperCase();
+  if (isZeroDecimalCurrency(code)) {
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: code,
+      minimumFractionDigits: 0,
+      maximumFractionDigits: 0,
+    }).format(amount as number);
+  }
   const value = (amount as number) / 100;
   return new Intl.NumberFormat("en-US", {
     style: "currency",
-    currency,
+    currency: code,
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   }).format(value);
