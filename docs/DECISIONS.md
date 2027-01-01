@@ -8,9 +8,9 @@
 - **Decision:** Represent currency amounts as integer `Cents` and durations as `Millis` via TypeScript branded types plus Zod schemas.
 - **Why:** Mixing dollars and cents (`54` vs `5400`) or seconds and milliseconds (`30` vs `30000`) is a classic silent production bug in payment and browser-timeout code.
 
-## ADR-003: Sticky Proxy Sessions, Never Rotate Mid-Payment
-- **Decision:** Pin every checkout session to a single proxy session ID and shipping-matched exit country from cart through payment; escalate tiers (`direct → isp → residential`) only on classified network blocks (`ip_blocked`, `geo_mismatch`), never on `selector_drift`, and never after payment submission begins.
-- **Why:** Rotating IP mid-checkout triggers merchant fraud declines, and blindly escalating to residential proxies on selector bugs burns bandwidth without fixing the root cause.
+## ADR-003: Sticky Proxy Sessions, Cloud Egress Fallback, Never Rotate Mid-Payment
+- **Decision:** Pin every checkout session to a single proxy session ID and shipping-matched exit country from cart through payment; allow `direct → isp → residential` escalation strictly for cloud/datacenter IP egress blocks (`ip_blocked`, `geo_mismatch`) during pre-payment browsing, never on `selector_drift`, never on interactive human challenges (`challenge_required`), and never after payment submission begins.
+- **Why:** Cloud/datacenter IPs (AWS/GCP/CI) are routinely blanket-blocked by merchant CDNs even on normal visits, whereas interactive challenges (CAPTCHAs, 3-D Secure, merchant OTPs) must always pause for human handoff. Locking the IP before payment prevents mid-checkout IP swaps from triggering merchant fraud declines.
 
 ## ADR-004: Database-Enforced At-Most-Once Payment Invariant
 - **Decision:** Enforce one active/completed/ambiguous payment attempt per `quote_id` via a partial unique index in Postgres (and equivalent atomic check in the local ledger adapter).
