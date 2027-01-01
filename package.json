@@ -23,6 +23,7 @@
     "mcp": "tsx src/mcp/server.ts"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
     "@modelcontextprotocol/sdk": "^1.25.0",
     "pg": "^8.16.0",
     "playwright": "1.57.0",

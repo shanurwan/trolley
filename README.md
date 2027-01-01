@@ -16,7 +16,7 @@ Open-source personal shopping agent that inspects store pages and checkouts in P
 ## Stack (Imported & Active Today)
 
 - **Runtime:** TypeScript (`strict`, branded `Cents`/`Millis`), Node.js 22+, Zod
-- **Browser & Protocol:** Playwright (Chromium), Model Context Protocol (`@modelcontextprotocol/sdk`)
+- **Browser, Agent & Protocol:** Playwright (Chromium), Anthropic SDK (`@anthropic-ai/sdk` optional compact-AX recovery explorer when `ANTHROPIC_API_KEY` is set), Model Context Protocol (`@modelcontextprotocol/sdk`)
 - **Storage:** PostgreSQL (`pg`, `db/schema.sql`) + zero-setup in-memory transactional ledger
 
 ## Planned / Not Yet Implemented

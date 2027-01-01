@@ -366,7 +366,14 @@ export class RealWebQuoteEngine {
       if (matchedAddSelector) {
         quoteStage = "cart";
         await page.waitForLoadState("domcontentloaded", { timeout: 3000 }).catch(() => {});
-        await page.waitForTimeout(300);
+        // Wait briefly for async AJAX cart drawers or "View cart" / "Checkout" controls to appear.
+        await page
+          .locator(
+            'button[name="checkout"], a[href*="/checkout"], a[href*="/cart"], button:has-text("Checkout"), button:has-text("Check out"), a:has-text("View cart")',
+          )
+          .first()
+          .waitFor({ state: "visible", timeout: 2200 })
+          .catch(() => {});
 
         const postCartObstacle = await this.clearNonChallengeObstacles(page, obstaclesHandled);
         if (postCartObstacle === "challenge_required") {
@@ -379,6 +386,9 @@ export class RealWebQuoteEngine {
             telemetry: buildTelemetry(),
           };
         }
+
+        // If WooCommerce / Shopify shows a "View cart" link first, follow it before looking for Checkout.
+        await this.tryOpenCartIfNeeded(page);
 
         // Step 2: Proceed to guest checkout (explicitly avoiding Shop Pay / Express wallets).
         const checkoutResult = await this.tryProceedToGuestCheckout(
@@ -665,11 +675,15 @@ export class RealWebQuoteEngine {
     const candidates = [
       ...(cachedSelector ? [cachedSelector] : []),
       'button[name="add"]',
+      'form[action*="/cart/add"] button[type="submit"]',
+      'button[name="add-to-cart"]',
+      "button.single_add_to_cart_button",
+      "#form-action-addToCart",
       'button[type="submit"]:has-text("Add to cart")',
       'button[type="submit"]:has-text("Add to bag")',
       'button:has-text("Add to Cart")',
       'button:has-text("Add to Bag")',
-      "button.single_add_to_cart_button",
+      'button[aria-label*="add to cart" i]',
       '[data-testid*="add-to-cart" i]',
     ];
 
@@ -679,6 +693,30 @@ export class RealWebQuoteEngine {
       }
     }
     return undefined;
+  }
+
+  private async tryOpenCartIfNeeded(page: Page): Promise<void> {
+    const checkoutVisible = await page
+      .locator(
+        'button[name="checkout"], a[href*="/checkout"]:not(:has-text("Shop Pay")), button:has-text("Proceed to Checkout"), a:has-text("Proceed to Checkout")',
+      )
+      .first()
+      .isVisible()
+      .catch(() => false);
+    if (checkoutVisible) return;
+
+    const viewCartSelectors = [
+      'a:has-text("View cart")',
+      'a:has-text("View Cart")',
+      'a:has-text("View bag")',
+      'a.wc-forward[href*="/cart"]',
+    ];
+    for (const sel of viewCartSelectors) {
+      if (await this.safeClickSelector(page, sel)) {
+        await page.waitForLoadState("domcontentloaded", { timeout: 4000 }).catch(() => {});
+        return;
+      }
+    }
   }
 
   private async tryProceedToGuestCheckout(
