@@ -1,3 +1,4 @@
+import { pathToFileURL } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -9,10 +10,13 @@ import { BasketSnapshotSchema } from "../types/checkout.js";
 import { cents, dollarsToCents, quoteId, tenantId, watchId } from "../types/money.js";
 import { evaluatePriceObservation } from "../watchers/price-watcher.js";
 
+const MAX_CONCURRENT_QUOTES = 2;
+
 export function createTrolleyMcpServer() {
   const ledger = new InMemoryLedgerStore();
   const proxyRouter = new ProxyRouter(proxyPoolFromEnv());
   const quoteEngine = new RealWebQuoteEngine({ ledger, proxyRouter });
+  let activeQuotes = 0;
 
   const server = new McpServer({
     name: "trolley",
@@ -21,7 +25,7 @@ export function createTrolleyMcpServer() {
 
   server.tool(
     "trolley_quote",
-    "Open a real product URL in Playwright (strictly quote-only, never pays), dismiss popups, read landed checkout breakdown, and run all deterministic safety guards.",
+    "Open a real public product URL in Playwright (strictly quote-only, never pays, private/loopback URLs blocked), dismiss popups, read landed checkout breakdown, and run all deterministic safety guards.",
     {
       productUrl: z.string().url(),
       shippingCountryCode: z.string().length(2).default("US"),
@@ -30,17 +34,38 @@ export function createTrolleyMcpServer() {
       proxyTier: z.enum(["direct", "isp", "residential"]).optional(),
     },
     async (args) => {
-      const result = await quoteEngine.runQuote({
-        tenantId: tenantId("mcp_local"),
-        productUrl: args.productUrl,
-        shippingCountryCode: args.shippingCountryCode,
-        ...(args.variantHint ? { variantHint: args.variantHint } : {}),
-        ...(args.maxTotalDollars !== undefined ? { maxTotalCents: dollarsToCents(args.maxTotalDollars) } : {}),
-        ...(args.proxyTier ? { proxyTier: args.proxyTier } : {}),
-      });
-      return {
-        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-      };
+      if (activeQuotes >= MAX_CONCURRENT_QUOTES) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                { ok: false, reason: `Concurrency limit reached (max ${MAX_CONCURRENT_QUOTES} active quotes).` },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }
+
+      activeQuotes++;
+      try {
+        const result = await quoteEngine.runQuote({
+          tenantId: tenantId("mcp_local"),
+          productUrl: args.productUrl,
+          shippingCountryCode: args.shippingCountryCode,
+          allowPrivateNetwork: false,
+          ...(args.variantHint ? { variantHint: args.variantHint } : {}),
+          ...(args.maxTotalDollars !== undefined ? { maxTotalCents: dollarsToCents(args.maxTotalDollars) } : {}),
+          ...(args.proxyTier ? { proxyTier: args.proxyTier } : {}),
+        });
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        };
+      } finally {
+        activeQuotes--;
+      }
     },
   );
 
@@ -124,7 +149,10 @@ export function createTrolleyMcpServer() {
   return server;
 }
 
-if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("server.ts")) {
+const isEntrypoint =
+  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isEntrypoint) {
   const server = createTrolleyMcpServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);

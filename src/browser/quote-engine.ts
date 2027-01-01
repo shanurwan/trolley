@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
+import { chromium, type Browser, type BrowserContext, type Page, type Request } from "playwright";
 import { assertExplorerLeastPrivilege, EXPLORER_ALLOWED_TOOLS } from "../agents/sdk-explorer.js";
 import { runGuards } from "../guards/runner.js";
 import type { CheckoutGuard } from "../guards/types.js";
 import type { LedgerStore } from "../ledger/store.js";
+import { redactPaymentSecrets } from "../payment/provider.js";
 import type { ProxyRouter, ProxyTier } from "../proxy/router.js";
 import {
   BasketSnapshotSchema,
@@ -15,7 +16,6 @@ import {
 } from "../types/checkout.js";
 import {
   cents,
-  dollarsToCents,
   millis,
   quoteId,
   sessionId,
@@ -23,7 +23,11 @@ import {
   type Millis,
   type TenantId,
 } from "../types/money.js";
-import { captureCompactSnapshot, type CompactPageSnapshot } from "./ax-snapshot.js";
+import {
+  captureCompactSnapshot,
+  parseLocaleDecimalToCents,
+  type CompactPageSnapshot,
+} from "./ax-snapshot.js";
 import { detectPageObstacle } from "./challenge.js";
 import { MemoryRecipeCache, type RecipeCache } from "./recipe-cache.js";
 
@@ -54,6 +58,8 @@ export interface QuoteRunRequest {
   readonly quoteTtlMs?: Millis;
   readonly timeoutMs?: Millis;
   readonly headless?: boolean;
+  /** Must be explicitly true for localhost/private-network test servers (SSRF guard). */
+  readonly allowPrivateNetwork?: boolean;
 }
 
 export type QuoteRunResult =
@@ -74,13 +80,69 @@ export type QuoteRunResult =
       readonly telemetry: RunTelemetry;
     };
 
-// URL patterns that indicate an irreversible order/payment submission.
-// Quote mode PHYSICALLY ABORTS any POST/PUT matching these patterns.
+// Comprehensive quote-mode payment submission blocker covering Shopify GraphQL,
+// WooCommerce Store API, BigCommerce, Stripe, PayPal, Adyen, Braintree, and generic REST.
 const PAYMENT_SUBMIT_URL_PATTERN =
-  /(\/api\/(pay|charge|orders?|checkout\/submit)|\/pay\b|\/charge\b|\/complete-order|\/place-order|\/submit-order|\/checkouts\/[^/]+\/processing|wc-ajax=checkout)/i;
+  /(\/api\/(storefront\/)?(payments?|pay|charge|orders?|checkout\/submit)|\/wp-json\/wc\/store\/v\d+\/checkout|wc-ajax=checkout|api\.stripe\.com\/v1\/(payment_intents|charges)|\/v2\/checkout\/orders\/[^/]+\/capture|\/(pay|charge|complete-order|place-order|submit-order)\b|\/checkouts\/[^/]+\/processing)/i;
+
+const PAYMENT_GRAPHQL_MUTATION_PATTERN =
+  /\b(SubmitForCompletion|completeCheckout|placeOrder|confirmPayment|processPayment|submitPayment|captureOrder|authorizePayment)\b/i;
+
+const FORBIDDEN_CLICK_LABEL_PATTERN =
+  /\b(pay\s+now|place\s+(your\s+)?order|complete\s+(your\s+)?(order|purchase)|submit\s+(order|payment)|confirm\s+and\s+pay|authorize\s+payment)\b/i;
 
 const DEFAULT_TIMEOUT_MS = millis(25_000);
 const DEFAULT_QUOTE_TTL_MS = millis(15 * 60_000);
+
+export function isPaymentSubmitRequest(request: Pick<Request, "method" | "url" | "postData">): boolean {
+  const method = request.method().toUpperCase();
+  if (method !== "POST" && method !== "PUT" && method !== "PATCH") {
+    return false;
+  }
+  const url = request.url();
+  if (PAYMENT_SUBMIT_URL_PATTERN.test(url)) {
+    return true;
+  }
+  const body = request.postData() ?? "";
+  if (/graphql/i.test(url) && PAYMENT_GRAPHQL_MUTATION_PATTERN.test(body)) {
+    return true;
+  }
+  return false;
+}
+
+export function assertSafeProductUrl(rawUrl: string, allowPrivateNetwork: boolean): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid product URL: ${rawUrl}`);
+  }
+
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error(`Unsupported URL protocol '${parsed.protocol}' (only http/https allowed).`);
+  }
+
+  if (!allowPrivateNetwork) {
+    const host = parsed.hostname.toLowerCase();
+    const isPrivate =
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host === "[::1]" ||
+      host.startsWith("10.") ||
+      host.startsWith("192.168.") ||
+      host.startsWith("169.254.") ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal");
+
+    if (isPrivate) {
+      throw new Error(`Refusing private/loopback URL '${host}' without allowPrivateNetwork=true.`);
+    }
+  }
+
+  return parsed;
+}
 
 export class RealWebQuoteEngine {
   private readonly ledger: LedgerStore;
@@ -108,86 +170,132 @@ export class RealWebQuoteEngine {
     const startMs = Date.now();
     const sid = sessionId(`q_${randomUUID()}`);
     const timeoutMs = (req.timeoutMs ?? DEFAULT_TIMEOUT_MS) as number;
-    const expectedDomain = new URL(req.productUrl).hostname;
     const obstaclesHandled: string[] = [];
     let blockedPaymentRequests = 0;
     let llmCalls = 0;
     let llmCostUsd = 0;
+    let leaseActive = false;
+    let leaseTier: ProxyTier = req.proxyTier ?? "direct";
+    let leaseCountry = req.shippingCountryCode.toUpperCase();
 
-    const lease = this.proxyRouter.acquire(sid, req.shippingCountryCode, req.proxyTier);
     let browser: Browser | undefined;
     let context: BrowserContext | undefined;
 
-    const buildTelemetry = (): RunTelemetry => ({
-      proxyTier: lease.tier,
-      proxyCountry: lease.countryCode,
-      proxyBytesIn: lease.bytesIn,
-      proxyBytesOut: lease.bytesOut,
-      proxyCostUsd: this.proxyRouter.estimateCostUsd(sid),
-      llmCalls,
-      llmCostUsd: Number(llmCostUsd.toFixed(6)),
-      durationMs: millis(Math.max(0, Date.now() - startMs)),
-    });
+    const buildTelemetry = (): RunTelemetry => {
+      if (leaseActive) {
+        try {
+          const current = this.proxyRouter.acquire(sid, leaseCountry);
+          return {
+            proxyTier: current.tier,
+            proxyCountry: current.countryCode,
+            proxyBytesIn: current.bytesIn,
+            proxyBytesOut: current.bytesOut,
+            proxyCostUsd: this.proxyRouter.estimateCostUsd(sid),
+            llmCalls,
+            llmCostUsd: Number(llmCostUsd.toFixed(6)),
+            durationMs: millis(Math.max(0, Date.now() - startMs)),
+          };
+        } catch {
+          // Fall through to empty telemetry if lease already released.
+        }
+      }
+      return {
+        proxyTier: leaseTier,
+        proxyCountry: leaseCountry,
+        proxyBytesIn: 0,
+        proxyBytesOut: 0,
+        proxyCostUsd: 0,
+        llmCalls,
+        llmCostUsd: Number(llmCostUsd.toFixed(6)),
+        durationMs: millis(Math.max(0, Date.now() - startMs)),
+      };
+    };
 
     try {
+      const parsedUrl = assertSafeProductUrl(req.productUrl, req.allowPrivateNetwork ?? false);
+      const expectedDomain = parsedUrl.hostname;
+
+      const lease = this.proxyRouter.acquire(sid, req.shippingCountryCode, req.proxyTier);
+      leaseActive = true;
+      leaseTier = lease.tier;
+      leaseCountry = lease.countryCode;
+
       browser = await chromium.launch({
         headless: req.headless ?? true,
         ...(lease.playwrightProxy ? { proxy: lease.playwrightProxy } : {}),
       });
 
+      // Block service workers so pages cannot bypass context.route payment interception.
       context = await browser.newContext({
-        locale: req.shippingCountryCode.toUpperCase() === "MY" ? "en-MY" : "en-US",
+        locale: leaseCountry === "MY" ? "en-MY" : "en-US",
         viewport: { width: 1280, height: 840 },
+        serviceWorkers: "block",
+      });
+
+      const recordSafe = (bytesIn: number, bytesOut: number) => {
+        if (!leaseActive) return;
+        try {
+          this.proxyRouter.recordTraffic(sid, bytesIn, bytesOut);
+        } catch {
+          // Ignore trailing events after teardown.
+        }
+      };
+
+      const attachMeters = (targetPage: Page) => {
+        targetPage.on("response", (response) => {
+          const cl = Number(response.headers()["content-length"] ?? "0");
+          if (Number.isFinite(cl) && cl > 0) {
+            recordSafe(cl, 0);
+            return;
+          }
+          // Measure real body length on chunked/compressed responses when available.
+          void response
+            .body()
+            .then((buf) => recordSafe(buf.byteLength, 0))
+            .catch(() => {});
+        });
+      };
+
+      context.on("page", attachMeters);
+
+      // HARD QUOTE-ONLY SAFETY BOUNDARY across ALL pages, iframes, and popups in the context.
+      await context.route("**/*", async (route) => {
+        try {
+          const request = route.request();
+
+          if (isPaymentSubmitRequest(request)) {
+            blockedPaymentRequests++;
+            await route.abort("blockedbyclient");
+            return;
+          }
+
+          // Save proxy bandwidth by skipping heavy media/font files during quoting.
+          const resourceType = request.resourceType();
+          if (resourceType === "media" || resourceType === "font") {
+            await route.abort();
+            return;
+          }
+
+          // Meter outbound bytes only for non-aborted requests actually sent over the wire.
+          const postDataLen = request.postDataBuffer()?.byteLength ?? 0;
+          recordSafe(0, postDataLen + request.url().length + 250);
+          await route.continue();
+        } catch {
+          // Page/context closed while request was in flight.
+        }
       });
 
       const page = await context.newPage();
+      attachMeters(page);
       page.setDefaultTimeout(timeoutMs);
 
-      // Meter real network traffic through ProxyRouter so every quote reports true MB & $/checkout.
-      page.on("request", (request) => {
-        const postDataLen = request.postDataBuffer()?.byteLength ?? 0;
-        const headerEst = request.url().length + 250;
-        this.proxyRouter.recordTraffic(sid, 0, postDataLen + headerEst);
-      });
-      page.on("response", (response) => {
-        const cl = Number(response.headers()["content-length"] ?? "0");
-        if (Number.isFinite(cl) && cl > 0) {
-          this.proxyRouter.recordTraffic(sid, cl, 0);
-        } else {
-          // Conservative fallback estimate when chunked encoding omits content-length.
-          this.proxyRouter.recordTraffic(sid, 1024, 0);
-        }
-      });
-
-      // HARD QUOTE-ONLY SAFETY BOUNDARY: physically abort payment-submission requests.
-      await page.route("**/*", async (route) => {
-        const request = route.request();
-        const method = request.method().toUpperCase();
-        const url = request.url();
-
-        if ((method === "POST" || method === "PUT") && PAYMENT_SUBMIT_URL_PATTERN.test(url)) {
-          blockedPaymentRequests++;
-          await route.abort("blockedbyclient");
-          return;
-        }
-
-        // Save proxy bandwidth by skipping heavy video/font files during quoting.
-        const resourceType = request.resourceType();
-        if (resourceType === "media" || resourceType === "font") {
-          await route.abort();
-          return;
-        }
-
-        await route.continue();
-      });
-
-      const navResponse = await page.goto(req.productUrl, {
+      const navResponse = await page.goto(parsedUrl.toString(), {
         waitUntil: "domcontentloaded",
         timeout: timeoutMs,
       });
 
       const status = navResponse?.status() ?? 0;
-      if (status === 403 || status === 429) {
+      if (status === 403 || status === 429 || status === 503) {
         const obstacle = await detectPageObstacle(page);
         const failureCode: FailureCode =
           obstacle.kind === "challenge_required" ? "challenge_required" : "ip_blocked";
@@ -203,10 +311,19 @@ export class RealWebQuoteEngine {
           telemetry: buildTelemetry(),
         };
       }
+      if (status >= 400) {
+        return {
+          ok: false,
+          failureCode: "selector_drift",
+          reason: `HTTP ${status} loading ${parsedUrl.toString()}.`,
+          obstaclesHandled,
+          blockedPaymentRequests,
+          telemetry: buildTelemetry(),
+        };
+      }
 
       await page.waitForLoadState("networkidle", { timeout: Math.min(5000, timeoutMs) }).catch(() => {});
 
-      // Check for interactive challenge (CAPTCHA / Turnstile) -> strict human handoff.
       const initialObstacle = await this.clearNonChallengeObstacles(page, obstaclesHandled);
       if (initialObstacle === "challenge_required") {
         return {
@@ -222,37 +339,39 @@ export class RealWebQuoteEngine {
       const productSnapshot = await captureCompactSnapshot(page);
       const cachedRecipe = await this.recipes.get(expectedDomain);
 
-      // Select requested variant if provided.
       if (req.variantHint) {
         await this.trySelectVariant(page, req.variantHint);
       }
 
-      // Ensure one-time purchase option is picked if a subscription toggle exists and recurring isn't requested.
       if (!req.allowRecurring) {
         await this.preferOneTimeOption(page, obstaclesHandled);
       }
 
       // Step 1: Try adding product to cart.
       let quoteStage: QuoteStage = "product_page";
-      let usedAddSelector = cachedRecipe?.addToCartSelector;
-      const added = await this.tryAddToCart(page, usedAddSelector);
+      let matchedAddSelector = await this.tryAddToCart(page, cachedRecipe?.addToCartSelector);
 
-      if (!added && this.explorer) {
+      if (!matchedAddSelector && this.explorer) {
         llmCalls++;
         const recovery = await this.explorer({
           stage: "add_to_cart",
           snapshot: await captureCompactSnapshot(page),
         });
         llmCostUsd += recovery.costUsd ?? 0;
-        if (recovery.action?.selector) {
-          usedAddSelector = recovery.action.selector;
-          await page.locator(recovery.action.selector).first().click({ timeout: 5000 }).catch(() => {});
+        if (recovery.action) {
+          assertExplorerLeastPrivilege([recovery.action.tool]);
+          const clicked = await this.safeClickSelector(page, recovery.action.selector);
+          if (clicked) matchedAddSelector = recovery.action.selector;
         }
       }
 
-      if (added || usedAddSelector) {
+      let matchedCheckoutSelector: string | undefined;
+
+      if (matchedAddSelector) {
         quoteStage = "cart";
-        await page.waitForTimeout(400);
+        await page.waitForLoadState("domcontentloaded", { timeout: 3000 }).catch(() => {});
+        await page.waitForTimeout(300);
+
         const postCartObstacle = await this.clearNonChallengeObstacles(page, obstaclesHandled);
         if (postCartObstacle === "challenge_required") {
           return {
@@ -265,25 +384,40 @@ export class RealWebQuoteEngine {
           };
         }
 
-        // Step 2: Proceed to guest checkout (explicitly avoiding Shop Pay / Express PayPal).
-        let usedCheckoutSelector = cachedRecipe?.checkoutSelector;
-        const reachedCheckout = await this.tryProceedToGuestCheckout(page, usedCheckoutSelector, obstaclesHandled);
+        // Step 2: Proceed to guest checkout (explicitly avoiding Shop Pay / Express wallets).
+        const checkoutResult = await this.tryProceedToGuestCheckout(
+          page,
+          cachedRecipe?.checkoutSelector,
+          obstaclesHandled,
+        );
+        if (checkoutResult.challengeDetected) {
+          return {
+            ok: false,
+            failureCode: "challenge_required",
+            reason: `Interactive challenge encountered while entering checkout on ${expectedDomain}.`,
+            obstaclesHandled,
+            blockedPaymentRequests,
+            telemetry: buildTelemetry(),
+          };
+        }
+        matchedCheckoutSelector = checkoutResult.selector;
 
-        if (!reachedCheckout && this.explorer) {
+        if (!matchedCheckoutSelector && this.explorer) {
           llmCalls++;
           const recovery = await this.explorer({
             stage: "proceed_to_checkout",
             snapshot: await captureCompactSnapshot(page),
           });
           llmCostUsd += recovery.costUsd ?? 0;
-          if (recovery.action?.selector) {
-            usedCheckoutSelector = recovery.action.selector;
-            await page.locator(recovery.action.selector).first().click({ timeout: 5000 }).catch(() => {});
+          if (recovery.action) {
+            assertExplorerLeastPrivilege([recovery.action.tool]);
+            const clicked = await this.safeClickSelector(page, recovery.action.selector);
+            if (clicked) matchedCheckoutSelector = recovery.action.selector;
           }
         }
 
         await page.waitForLoadState("domcontentloaded", { timeout: 5000 }).catch(() => {});
-        await page.waitForTimeout(400);
+        await page.waitForTimeout(350);
 
         const checkoutObstacle = await this.clearNonChallengeObstacles(page, obstaclesHandled);
         if (checkoutObstacle === "challenge_required") {
@@ -297,16 +431,8 @@ export class RealWebQuoteEngine {
           };
         }
 
-        if (reachedCheckout || /checkout|cart/i.test(page.url())) {
+        if (matchedCheckoutSelector || /checkout/i.test(page.url())) {
           quoteStage = /checkout/i.test(page.url()) ? "checkout" : "cart";
-          await this.recipes.save({
-            domain: expectedDomain,
-            platform: productSnapshot.productMetadata.platformHint,
-            ...(usedAddSelector ? { addToCartSelector: usedAddSelector } : {}),
-            ...(usedCheckoutSelector ? { checkoutSelector: usedCheckoutSelector } : {}),
-            updatedAt: new Date().toISOString(),
-            successCount: (cachedRecipe?.successCount ?? 0) + 1,
-          });
         }
       }
 
@@ -315,8 +441,21 @@ export class RealWebQuoteEngine {
         productSnapshot,
         finalSnapshot,
         fallbackDomain: expectedDomain,
-        shippingCountryCode: req.shippingCountryCode,
+        shippingCountryCode: leaseCountry,
+        ...(req.variantHint ? { variantHint: req.variantHint } : {}),
       });
+
+      // Refuse silent $0.00 quotes when price extraction completely failed.
+      if ((basket.totalCents as number) === 0 && (basket.subtotalCents as number) === 0) {
+        return {
+          ok: false,
+          failureCode: "selector_drift",
+          reason: `Could not extract a non-zero price on ${expectedDomain} (stage: ${quoteStage}).`,
+          obstaclesHandled,
+          blockedPaymentRequests,
+          telemetry: buildTelemetry(),
+        };
+      }
 
       const guardReport = runGuards(
         {
@@ -328,12 +467,24 @@ export class RealWebQuoteEngine {
         this.guards,
       );
 
+      // Persist recipe ONLY after extraction + guards succeed (prevents poisoning cache with scam/broken flows).
+      if (guardReport.passed && (matchedAddSelector || matchedCheckoutSelector)) {
+        await this.recipes.save({
+          domain: expectedDomain,
+          platform: productSnapshot.productMetadata.platformHint,
+          ...(matchedAddSelector ? { addToCartSelector: matchedAddSelector } : {}),
+          ...(matchedCheckoutSelector ? { checkoutSelector: matchedCheckoutSelector } : {}),
+          updatedAt: new Date().toISOString(),
+          successCount: (cachedRecipe?.successCount ?? 0) + 1,
+        });
+      }
+
       const now = new Date();
       const ttlMs = (req.quoteTtlMs ?? DEFAULT_QUOTE_TTL_MS) as number;
       const quote: Quote = {
         id: quoteId(`qt_${randomUUID()}`),
         tenantId: req.tenantId,
-        productUrl: req.productUrl,
+        productUrl: parsedUrl.toString(),
         basket,
         basketHash: computeBasketHash(basket),
         guardReport,
@@ -352,19 +503,51 @@ export class RealWebQuoteEngine {
         telemetry: buildTelemetry(),
       };
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const safeMsg = redactPaymentSecrets(rawMsg);
       return {
         ok: false,
-        failureCode: /timeout|net::ERR/i.test(msg) ? "ip_blocked" : "selector_drift",
-        reason: msg,
+        failureCode: /timeout|net::ERR/i.test(safeMsg) ? "ip_blocked" : "selector_drift",
+        reason: safeMsg,
         obstaclesHandled,
         blockedPaymentRequests,
         telemetry: buildTelemetry(),
       };
     } finally {
-      await context?.close().catch(() => {});
+      if (context) {
+        await context.unrouteAll({ behavior: "ignoreErrors" }).catch(() => {});
+        await context.close().catch(() => {});
+      }
       await browser?.close().catch(() => {});
-      this.proxyRouter.release(sid);
+      if (leaseActive) {
+        leaseActive = false;
+        this.proxyRouter.release(sid);
+      }
+    }
+  }
+
+  /**
+   * Clicks a selector ONLY after verifying its visible text/aria-label is NOT an
+   * irreversible payment submission button ("Pay now", "Place order", etc.).
+   */
+  private async safeClickSelector(page: Page, selector: string): Promise<boolean> {
+    const loc = page.locator(selector).first();
+    if ((await loc.count().catch(() => 0)) === 0) return false;
+    if (!(await loc.isVisible().catch(() => false))) return false;
+
+    const label = await loc
+      .evaluate((el) => `${el.getAttribute("aria-label") || ""} ${(el as HTMLElement).innerText || el.textContent || ""}`)
+      .catch(() => "");
+
+    if (FORBIDDEN_CLICK_LABEL_PATTERN.test(label)) {
+      return false;
+    }
+
+    try {
+      await loc.click({ timeout: 4000 });
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -373,14 +556,23 @@ export class RealWebQuoteEngine {
     obstaclesHandled: string[],
   ): Promise<"ok" | "challenge_required"> {
     for (let attempt = 0; attempt < 3; attempt++) {
-      const obstacle = await detectPageObstacle(page);
+      let obstacle;
+      try {
+        obstacle = await detectPageObstacle(page);
+      } catch {
+        // Navigation in progress; wait briefly and retry detection.
+        await page.waitForLoadState("domcontentloaded", { timeout: 3000 }).catch(() => {});
+        continue;
+      }
+
       if (obstacle.kind === "none") return "ok";
       if (obstacle.kind === "challenge_required") return "challenge_required";
 
       if (obstacle.kind === "popup_overlay") {
-        await page.locator(obstacle.dismissSelector).first().click({ timeout: 3000 }).catch(async () => {
+        const clicked = await this.safeClickSelector(page, obstacle.dismissSelector);
+        if (!clicked) {
           await page.keyboard.press("Escape").catch(() => {});
-        });
+        }
         obstaclesHandled.push(obstacle.evidence);
         await page.waitForTimeout(250);
         continue;
@@ -388,7 +580,7 @@ export class RealWebQuoteEngine {
 
       if (obstacle.kind === "shop_pay_hijack") {
         if (obstacle.escapeSelector) {
-          await page.locator(obstacle.escapeSelector).first().click({ timeout: 3000 }).catch(() => {});
+          await this.safeClickSelector(page, obstacle.escapeSelector);
         } else {
           await page.keyboard.press("Escape").catch(() => {});
         }
@@ -400,11 +592,28 @@ export class RealWebQuoteEngine {
   }
 
   private async trySelectVariant(page: Page, variantHint: string): Promise<void> {
-    const btn = page
-      .locator(`button, label, [role="radio"], option`)
-      .filter({ hasText: new RegExp(escapeRegex(variantHint), "i") })
-      .first();
-    if ((await btn.count()) > 0) {
+    const regex = new RegExp(escapeRegex(variantHint), "i");
+
+    // 1. Try <select> dropdowns properly via selectOption().
+    const selects = page.locator("select");
+    const selectCount = await selects.count().catch(() => 0);
+    for (let i = 0; i < Math.min(selectCount, 6); i++) {
+      const sel = selects.nth(i);
+      if (!(await sel.isVisible().catch(() => false))) continue;
+      const optionLabels = await sel
+        .locator("option")
+        .allTextContents()
+        .catch(() => [] as string[]);
+      const matched = optionLabels.find((lbl) => regex.test(lbl));
+      if (matched) {
+        await sel.selectOption({ label: matched.trim() }).catch(() => {});
+        return;
+      }
+    }
+
+    // 2. Try clickable swatch/radio/button controls.
+    const btn = page.locator('button, label, [role="radio"]').filter({ hasText: regex }).first();
+    if ((await btn.count().catch(() => 0)) > 0) {
       await btn.click({ timeout: 3000 }).catch(() => {});
     }
   }
@@ -414,13 +623,17 @@ export class RealWebQuoteEngine {
       .locator('label, button, [role="radio"]')
       .filter({ hasText: /one[\s-]?time\s+purchase|buy\s+once/i })
       .first();
-    if ((await oneTime.count()) > 0) {
-      await oneTime.click({ timeout: 2500 }).catch(() => {});
-      obstaclesHandled.push("Selected one-time purchase option over subscription");
+    if ((await oneTime.count().catch(() => 0)) > 0 && (await oneTime.isVisible().catch(() => false))) {
+      try {
+        await oneTime.click({ timeout: 2500 });
+        obstaclesHandled.push("Selected one-time purchase option over subscription");
+      } catch {
+        // Do not claim handled when click failed.
+      }
     }
   }
 
-  private async tryAddToCart(page: Page, cachedSelector?: string): Promise<boolean> {
+  private async tryAddToCart(page: Page, cachedSelector?: string): Promise<string | undefined> {
     const candidates = [
       ...(cachedSelector ? [cachedSelector] : []),
       'button[name="add"]',
@@ -428,29 +641,23 @@ export class RealWebQuoteEngine {
       'button[type="submit"]:has-text("Add to bag")',
       'button:has-text("Add to Cart")',
       'button:has-text("Add to Bag")',
-      'button.single_add_to_cart_button',
+      "button.single_add_to_cart_button",
       '[data-testid*="add-to-cart" i]',
     ];
 
     for (const sel of candidates) {
-      const loc = page.locator(sel).first();
-      if ((await loc.count()) > 0 && (await loc.isVisible().catch(() => false))) {
-        try {
-          await loc.click({ timeout: 4000 });
-          return true;
-        } catch {
-          // Try next selector.
-        }
+      if (await this.safeClickSelector(page, sel)) {
+        return sel;
       }
     }
-    return false;
+    return undefined;
   }
 
   private async tryProceedToGuestCheckout(
     page: Page,
     cachedSelector: string | undefined,
     obstaclesHandled: string[],
-  ): Promise<boolean> {
+  ): Promise<{ selector?: string; challengeDetected: boolean }> {
     const candidates = [
       ...(cachedSelector ? [cachedSelector] : []),
       'button:has-text("Check out as guest")',
@@ -464,20 +671,17 @@ export class RealWebQuoteEngine {
     ];
 
     for (const sel of candidates) {
-      const loc = page.locator(sel).first();
-      if ((await loc.count()) > 0 && (await loc.isVisible().catch(() => false))) {
-        try {
-          await loc.click({ timeout: 4000 });
-          await page.waitForTimeout(300);
-          // Immediately check if Shop Pay hijacked the checkout click and escape it.
-          await this.clearNonChallengeObstacles(page, obstaclesHandled);
-          return true;
-        } catch {
-          // Try next selector.
+      if (await this.safeClickSelector(page, sel)) {
+        await page.waitForLoadState("domcontentloaded", { timeout: 3000 }).catch(() => {});
+        await page.waitForTimeout(250);
+        const postObstacle = await this.clearNonChallengeObstacles(page, obstaclesHandled);
+        if (postObstacle === "challenge_required") {
+          return { selector: sel, challengeDetected: true };
         }
+        return { selector: sel, challengeDetected: false };
       }
     }
-    return false;
+    return { challengeDetected: false };
   }
 }
 
@@ -486,19 +690,29 @@ export function extractBasketFromSnapshots(params: {
   finalSnapshot: CompactPageSnapshot;
   fallbackDomain: string;
   shippingCountryCode: string;
+  variantHint?: string;
 }): BasketSnapshot {
-  const { productSnapshot, finalSnapshot, fallbackDomain, shippingCountryCode } = params;
-  const lines = finalSnapshot.visiblePriceLines;
+  const { productSnapshot, finalSnapshot, fallbackDomain, shippingCountryCode, variantHint } = params;
+  const allLines = finalSnapshot.allVisibleLines.length > 0
+    ? finalSnapshot.allVisibleLines
+    : finalSnapshot.visiblePriceLines;
 
-  const parsedSubtotal = findLabeledAmount(lines, /\bsubtotal\b/i);
-  const parsedShipping = findLabeledAmount(lines, /\b(shipping|delivery)\b/i);
-  const parsedTax = findLabeledAmount(lines, /\b(tax|vat|gst|estimated\s+tax)\b/i);
-  const parsedDiscount = findLabeledAmount(lines, /\b(discount|promo|savings)\b/i);
-  const parsedTotal = findLabeledAmount(lines, /\b(order\s+total|estimated\s+total|total)\b/i);
+  // Scan bottom-up so real checkout summary rows win over top-of-page promo/upsell banners.
+  const parsedSubtotal = findLabeledAmount(allLines, /\bsubtotal\b/i);
+  const parsedShipping = findLabeledAmount(allLines, /\b(shipping|delivery)\b/i, {
+    allowFreeWhenLabelAnchored: true,
+  });
+  const parsedTax = findLabeledAmount(allLines, /\b(estimated\s+tax|sales\s+tax|tax|vat|gst)\b/i);
+  const parsedDiscount = findLabeledAmount(allLines, /\b(discount|promo|savings)\b/i);
+  const parsedTotal =
+    findLabeledAmount(allLines, /\b(order\s+total|grand\s+total|estimated\s+total|total\s+due)\b/i) ??
+    findLabeledAmount(allLines, /\btotal\b/i, {
+      excludeLabelRegex: /\b(subtotal|total\s+savings|total\s+discount|total\s+tax|total\s+items)\b/i,
+    });
 
   const fallbackPrice =
     productSnapshot.productMetadata.priceCents ??
-    findAnyAmount(lines) ??
+    findAnyAmount(finalSnapshot.visiblePriceLines) ??
     cents(0);
 
   const subtotalCents = parsedSubtotal ?? fallbackPrice;
@@ -517,9 +731,10 @@ export function extractBasketFromSnapshots(params: {
       ),
     );
 
+  // Prefer live checkout currency over product-page JSON-LD currency (handles geo currency switches).
   const currency =
+    detectCurrencyFromLines(finalSnapshot.visiblePriceLines) ??
     productSnapshot.productMetadata.currency ??
-    detectCurrencyFromLines(lines) ??
     "USD";
 
   const itemTitle =
@@ -541,6 +756,7 @@ export function extractBasketFromSnapshots(params: {
     items: [
       {
         title: itemTitle,
+        ...(variantHint ? { variant: variantHint } : {}),
         quantity: 1,
         unitPriceCents: subtotalCents,
         recurring: false,
@@ -557,35 +773,80 @@ export function extractBasketFromSnapshots(params: {
   });
 }
 
-function findLabeledAmount(lines: readonly string[], labelRegex: RegExp): Cents | undefined {
-  for (const line of lines) {
+function findLabeledAmount(
+  lines: readonly string[],
+  labelRegex: RegExp,
+  opts?: { allowFreeWhenLabelAnchored?: boolean; excludeLabelRegex?: RegExp },
+): Cents | undefined {
+  // Scan bottom-up so the final checkout summary wins over top-of-page promo banners.
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
     if (!labelRegex.test(line)) continue;
-    if (/\bfree\b/i.test(line)) return cents(0);
-    const amount = parseMoneyFromString(line);
-    if (amount !== undefined) return amount;
+    if (opts?.excludeLabelRegex?.test(line)) continue;
+
+    // 1. Check for an explicit monetary amount on the same line FIRST (so "Order Total (Free shipping): $49" returns $49).
+    const sameLineAmount = parseMoneyFromString(line);
+    if (sameLineAmount !== undefined) return sameLineAmount;
+
+    // 2. Check adjacent next line (handles multi-line rows like "Subtotal\n$49.00").
+    const nextLine = lines[i + 1];
+    if (nextLine && nextLine.length < 40) {
+      const nextAmount = parseMoneyFromString(nextLine);
+      if (nextAmount !== undefined) return nextAmount;
+      if (opts?.allowFreeWhenLabelAnchored && /^free$/i.test(nextLine.trim())) {
+        return cents(0);
+      }
+    }
+
+    // 3. Only treat "free" on same line as $0 when the line is specifically a shipping row (not "Free shipping over $75").
+    if (
+      opts?.allowFreeWhenLabelAnchored &&
+      /^(shipping|delivery)\s*:?\s*free\b/i.test(line.trim())
+    ) {
+      return cents(0);
+    }
   }
   return undefined;
 }
 
 function findAnyAmount(lines: readonly string[]): Cents | undefined {
-  for (const line of lines) {
-    const amount = parseMoneyFromString(line);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const amount = parseMoneyFromString(lines[i]!);
     if (amount !== undefined && (amount as number) > 0) return amount;
   }
   return undefined;
 }
 
-function parseMoneyFromString(text: string): Cents | undefined {
-  const match = text.match(/(?:USD|MYR|RM|\$|€|£)\s*-?(\d{1,5}(?:,\d{3})*(?:\.\d{2})?)/i);
-  if (!match?.[1]) return undefined;
-  const num = Number(match[1].replaceAll(",", ""));
-  if (!Number.isFinite(num) || num < 0) return undefined;
-  return dollarsToCents(num);
+/**
+ * Parses prefixed or suffixed currency amounts safely:
+ * "$49.00", "-$10.00", "RM 450.00", "C$49.00", "€49,99", "49.00 €", "49.00 USD".
+ * Uses strict word boundaries on letter currency codes so "CONFIRM20" never matches "RM20".
+ */
+export function parseMoneyFromString(text: string): Cents | undefined {
+  const prefixMatch = text.match(
+    /(?:-?\s*)?(?:(?:C|A|S|HK|NZ|US)\$|[$€£]|(?:\b(?:USD|MYR|RM|CAD|AUD|SGD|HKD|EUR|GBP)\b))\s*-?(\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)/i,
+  );
+  if (prefixMatch?.[1]) {
+    return parseLocaleDecimalToCents(prefixMatch[1]);
+  }
+
+  const suffixMatch = text.match(
+    /\b(\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)\s*(?:[€£]|(?:USD|MYR|RM|CAD|AUD|SGD|HKD|EUR|GBP)\b)/i,
+  );
+  if (suffixMatch?.[1]) {
+    return parseLocaleDecimalToCents(suffixMatch[1]);
+  }
+
+  return undefined;
 }
 
 function detectCurrencyFromLines(lines: readonly string[]): string | undefined {
   const joined = lines.join(" ");
   if (/\bMYR\b|\bRM\s*\d/i.test(joined)) return "MYR";
+  if (/\bCAD\b|C\$\s*\d/i.test(joined)) return "CAD";
+  if (/\bAUD\b|A\$\s*\d/i.test(joined)) return "AUD";
+  if (/\bSGD\b|S\$\s*\d/i.test(joined)) return "SGD";
+  if (/\bHKD\b|HK\$\s*\d/i.test(joined)) return "HKD";
   if (/€|\bEUR\b/i.test(joined)) return "EUR";
   if (/£|\bGBP\b/i.test(joined)) return "GBP";
   if (/\$|\bUSD\b/i.test(joined)) return "USD";

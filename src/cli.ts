@@ -12,11 +12,41 @@ import { cents, dollarsToCents, formatCents, tenantId, watchId } from "./types/m
 import { evaluatePriceObservation } from "./watchers/price-watcher.js";
 
 const [, , command, ...rest] = process.argv;
+const VALID_TIERS = new Set<ProxyTier>(["direct", "isp", "residential"]);
+const VALUE_FLAGS = new Set(["--country", "--max", "--variant", "--tier"]);
 
-function readFlag(args: readonly string[], name: string): string | undefined {
-  const idx = args.indexOf(name);
-  if (idx === -1) return undefined;
-  return args[idx + 1];
+function parseArgs(args: readonly string[]): {
+  positional: string[];
+  flags: Map<string, string | true>;
+} {
+  const positional: string[] = [];
+  const flags = new Map<string, string | true>();
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg.startsWith("--")) {
+      if (VALUE_FLAGS.has(arg)) {
+        const val = args[i + 1];
+        if (!val || val.startsWith("--")) {
+          throw new Error(`Flag ${arg} requires a value.`);
+        }
+        flags.set(arg, val);
+        i++;
+      } else {
+        flags.set(arg, true);
+      }
+    } else {
+      positional.push(arg);
+    }
+  }
+  return { positional, flags };
+}
+
+function parseTier(raw: string | true | undefined): ProxyTier | undefined {
+  if (raw === undefined || raw === true) return undefined;
+  if (!VALID_TIERS.has(raw as ProxyTier)) {
+    throw new Error(`Invalid --tier '${raw}'. Expected one of: direct, isp, residential.`);
+  }
+  return raw as ProxyTier;
 }
 
 async function main() {
@@ -34,18 +64,28 @@ Commands:
     return;
   }
 
+  const { positional, flags } = parseArgs(rest);
+
   if (command === "quote") {
-    const url = rest.find((a) => !a.startsWith("--"));
+    const url = positional[0];
     if (!url) {
       console.error("Usage: trolley quote <productUrl> [--country US] [--max 100]");
       process.exitCode = 1;
       return;
     }
 
-    const country = readFlag(rest, "--country") ?? "US";
-    const maxRaw = readFlag(rest, "--max");
-    const variantHint = readFlag(rest, "--variant");
-    const tier = readFlag(rest, "--tier") as ProxyTier | undefined;
+    const country = typeof flags.get("--country") === "string" ? (flags.get("--country") as string) : "US";
+    const maxRaw = flags.get("--max");
+    let maxTotalCents;
+    if (typeof maxRaw === "string") {
+      const parsed = Number(maxRaw);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        throw new Error(`Invalid --max '${maxRaw}'. Expected a positive number in dollars.`);
+      }
+      maxTotalCents = dollarsToCents(parsed);
+    }
+    const variantHint = typeof flags.get("--variant") === "string" ? (flags.get("--variant") as string) : undefined;
+    const tier = parseTier(flags.get("--tier"));
 
     const ledger = new InMemoryLedgerStore();
     const proxyRouter = new ProxyRouter(proxyPoolFromEnv());
@@ -56,8 +96,9 @@ Commands:
       tenantId: tenantId("cli_user"),
       productUrl: url,
       shippingCountryCode: country,
+      allowPrivateNetwork: flags.has("--allow-local"),
       ...(variantHint ? { variantHint } : {}),
-      ...(maxRaw ? { maxTotalCents: dollarsToCents(Number(maxRaw)) } : {}),
+      ...(maxTotalCents !== undefined ? { maxTotalCents } : {}),
       ...(tier ? { proxyTier: tier } : {}),
     });
 
@@ -67,7 +108,7 @@ Commands:
   }
 
   if (command === "gym") {
-    if (!rest.includes("--live")) {
+    if (!flags.has("--live")) {
       console.log(
         JSON.stringify(
           {
@@ -81,7 +122,7 @@ Commands:
       return;
     }
 
-    const tier = readFlag(rest, "--tier") as ProxyTier | undefined;
+    const tier = parseTier(flags.get("--tier"));
     const ledger = new InMemoryLedgerStore();
     const proxyRouter = new ProxyRouter(proxyPoolFromEnv());
     const recipes = new FileRecipeCache(".trolley/recipes.json");
@@ -125,7 +166,7 @@ Commands:
     return;
   }
 
-  if (command === "guards" && rest.includes("--demo")) {
+  if (command === "guards" && flags.has("--demo")) {
     const sneakyBasket = BasketSnapshotSchema.parse({
       merchantDomain: "roast-goods.example",
       checkoutUrl: "https://roast-goods.example/checkout",
@@ -159,7 +200,7 @@ Commands:
     return;
   }
 
-  if (command === "watch" && rest.includes("--demo")) {
+  if (command === "watch" && flags.has("--demo")) {
     const rule = {
       id: watchId("demo_grinder"),
       productUrl: "https://roast-goods.example/products/hand-grinder",
@@ -202,4 +243,7 @@ Commands:
   process.exitCode = 1;
 }
 
-await main();
+main().catch((err: unknown) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exitCode = 1;
+});
