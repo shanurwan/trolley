@@ -32,6 +32,7 @@ import {
   type CompactPageSnapshot,
 } from "./ax-snapshot.js";
 import { detectPageObstacle } from "./challenge.js";
+import { EgressGuardProxy } from "./egress-proxy.js";
 import { assertSafeProductUrl, assertSafeUrlWithDns } from "./net-guard.js";
 import { MemoryRecipeCache, type RecipeCache } from "./recipe-cache.js";
 
@@ -67,6 +68,8 @@ export interface QuoteRunRequest {
   readonly headless?: boolean;
   /** Must be explicitly true for localhost/private-network test servers (SSRF guard). */
   readonly allowPrivateNetwork?: boolean;
+  /** Narrow allowlist of specific test origins (keeps egress proxy SSRF blocking active for all other hops). */
+  readonly allowedTestOrigins?: readonly string[];
 }
 
 export type QuoteRunResult =
@@ -153,6 +156,7 @@ export class RealWebQuoteEngine {
 
     let browser: Browser | undefined;
     let context: BrowserContext | undefined;
+    let egressProxy: EgressGuardProxy | undefined;
 
     const buildTelemetry = (): RunTelemetry => {
       if (leaseActive) {
@@ -186,8 +190,9 @@ export class RealWebQuoteEngine {
 
     try {
       const allowPrivate = req.allowPrivateNetwork ?? false;
+      const allowedOrigins = req.allowedTestOrigins ? new Set(req.allowedTestOrigins) : undefined;
       const verifiedHosts = new Set<string>();
-      const parsedUrl = await assertSafeUrlWithDns(req.productUrl, allowPrivate, verifiedHosts);
+      const parsedUrl = await assertSafeUrlWithDns(req.productUrl, allowPrivate, verifiedHosts, allowedOrigins);
       const expectedDomain = parsedUrl.hostname;
 
       const lease = this.proxyRouter.acquire(sid, req.shippingCountryCode, req.proxyTier);
@@ -195,9 +200,20 @@ export class RealWebQuoteEngine {
       leaseTier = lease.tier;
       leaseCountry = lease.countryCode;
 
+      let launchProxy = lease.playwrightProxy;
+      if (!allowPrivate) {
+        egressProxy = new EgressGuardProxy({
+          ...(lease.playwrightProxy ? { upstreamProxy: lease.playwrightProxy } : {}),
+          ...(allowedOrigins ? { allowedTestOrigins: allowedOrigins } : {}),
+        });
+        const guardUrl = await egressProxy.start();
+        // `<-loopback>` disables Chromium's implicit localhost proxy bypass so 127.0.0.x redirects are also guarded.
+        launchProxy = { server: guardUrl, bypass: "<-loopback>" };
+      }
+
       browser = await chromium.launch({
         headless: req.headless ?? true,
-        ...(lease.playwrightProxy ? { proxy: lease.playwrightProxy } : {}),
+        ...(launchProxy ? { proxy: launchProxy } : {}),
       });
 
       // Block service workers so pages cannot bypass context.route payment interception.
@@ -233,19 +249,12 @@ export class RealWebQuoteEngine {
 
       context.on("page", attachMeters);
 
-      // HARD QUOTE-ONLY SAFETY & SSRF BOUNDARY across ALL pages, iframes, redirects, and popups.
+      // HARD QUOTE-ONLY SAFETY BOUNDARY across ALL pages, iframes, and popups.
+      // (SSRF & redirect IP checks run at TCP connect time in EgressGuardProxy so Chromium keeps
+      // native URL tracking, redirect handling, and origin cookie isolation.)
       await context.route("**/*", async (route) => {
         try {
           const request = route.request();
-
-          if (!allowPrivate) {
-            try {
-              await assertSafeUrlWithDns(request.url(), false, verifiedHosts);
-            } catch {
-              await route.abort("blockedbyclient");
-              return;
-            }
-          }
 
           if (isPaymentSubmitRequest(request)) {
             blockedPaymentRequests++;
@@ -530,6 +539,7 @@ export class RealWebQuoteEngine {
         await context.close().catch(() => {});
       }
       await browser?.close().catch(() => {});
+      await egressProxy?.close().catch(() => {});
       if (leaseActive) {
         leaseActive = false;
         this.proxyRouter.release(sid);
