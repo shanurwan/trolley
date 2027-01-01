@@ -567,6 +567,104 @@ test("Unmatched variantHint fails with variant_not_found instead of copying fake
   }
 });
 
+test("Scoped variant selector ignores media/gallery buttons ('View large image', '.product-variant-media Large photo'), matches .sizes buttons, and rejects cart mismatch (Issue #6)", async () => {
+  const store = createServer((req, res) => {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    if (req.url === "/gallery-trap") {
+      res.end(`<!doctype html><html><head><title>Mug</title></head><body>
+        <h1>Mug</h1><p>$30.00</p>
+        <button type="button">View large image</button>
+        <div class="product-variant-media">
+          <button type="button">Large photo</button>
+        </div>
+        <button name="add" onclick="window.location.href='/checkout-large'">Add to Cart</button>
+      </body></html>`);
+      return;
+    }
+    if (req.url === "/sizes-ok") {
+      res.end(`<!doctype html><html><head><title>Tee</title></head><body>
+        <h1>Tee</h1><p>$28.00</p>
+        <div class="sizes">
+          <button type="button" onclick="window.__sz='Small'">Small</button>
+          <button type="button" onclick="window.__sz='Large'">Large</button>
+        </div>
+        <button name="add" onclick="window.location.href='/checkout-' + (window.__sz || 'none').toLowerCase()">Add to Cart</button>
+      </body></html>`);
+      return;
+    }
+    if (req.url === "/sizes-mismatch") {
+      res.end(`<!doctype html><html><head><title>Tee</title></head><body>
+        <h1>Tee</h1><p>$28.00</p>
+        <div class="sizes">
+          <button type="button">Small</button>
+          <button type="button">Large</button>
+        </div>
+        <button name="add" onclick="window.location.href='/checkout-small'">Add to Cart</button>
+      </body></html>`);
+      return;
+    }
+    if (req.url === "/checkout-large") {
+      res.end(`<!doctype html><html><head><title>Checkout</title></head><body>
+        <p>Size: Large</p>
+        <p>Subtotal: $28.00</p><p>Shipping: $5.00</p><p>Tax: $0.00</p><p>Order Total: $33.00</p>
+      </body></html>`);
+      return;
+    }
+    res.end(`<!doctype html><html><head><title>Checkout</title></head><body>
+      <p>Size: Small</p>
+      <p>Subtotal: $28.00</p><p>Shipping: $5.00</p><p>Tax: $0.00</p><p>Order Total: $33.00</p>
+    </body></html>`);
+  });
+  await new Promise<void>((r) => store.listen(0, "127.0.0.1", () => r()));
+  const baseUrl = `http://127.0.0.1:${(store.address() as AddressInfo).port}`;
+
+  try {
+    const engine = new RealWebQuoteEngine({
+      ledger: new InMemoryLedgerStore(),
+      proxyRouter: new ProxyRouter(),
+    });
+
+    // 1. Must NOT click "View large image" or "Large photo" inside .product-variant-media.
+    const galleryTrap = await engine.runQuote({
+      tenantId: tenantId("test_user"),
+      productUrl: `${baseUrl}/gallery-trap`,
+      shippingCountryCode: "US",
+      variantHint: "Large",
+      allowPrivateNetwork: true,
+    });
+    assert.equal(galleryTrap.ok, false);
+    if (!galleryTrap.ok) assert.equal(galleryTrap.failureCode, "variant_not_found");
+
+    // 2. Must cleanly select "Large" inside <div class="sizes"> and verify checkout variant.
+    const sizesOk = await engine.runQuote({
+      tenantId: tenantId("test_user"),
+      productUrl: `${baseUrl}/sizes-ok`,
+      shippingCountryCode: "US",
+      variantHint: "Large",
+      allowPrivateNetwork: true,
+    });
+    assert.equal(sizesOk.ok, true);
+    if (sizesOk.ok) {
+      assert.equal(sizesOk.quote.basket.items[0]?.variant, "Large");
+      assert.equal(sizesOk.quote.basket.totalCents, 3300);
+    }
+
+    // 3. Must fail when cart/checkout explicitly displays a different variant ("Size: Small").
+    const mismatch = await engine.runQuote({
+      tenantId: tenantId("test_user"),
+      productUrl: `${baseUrl}/sizes-mismatch`,
+      shippingCountryCode: "US",
+      variantHint: "Large",
+      allowPrivateNetwork: true,
+    });
+    assert.equal(mismatch.ok, false);
+    if (!mismatch.ok) assert.equal(mismatch.failureCode, "variant_not_found");
+  } finally {
+    store.closeAllConnections();
+    store.close();
+  }
+});
+
 test("Checkout quantity 2 at $60 subtotal for $30 item reports quantity 2 and unitPriceCents 3000 (Issue #7)", async () => {
   const { server, baseUrl } = await startTestStore();
   try {

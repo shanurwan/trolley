@@ -443,6 +443,20 @@ export class RealWebQuoteEngine {
       }
 
       const finalSnapshot = await captureCompactSnapshot(page);
+      if (selectedVariant && req.variantHint && quoteStage !== "product_page") {
+        const variantCheck = verifyCartVariantMatches(finalSnapshot, selectedVariant, req.variantHint);
+        if (!variantCheck.ok) {
+          return {
+            ok: false,
+            failureCode: "variant_not_found",
+            reason: `Cart/checkout displays variant "${variantCheck.observed}" instead of requested "${selectedVariant}" on ${expectedDomain}.`,
+            obstaclesHandled,
+            blockedPaymentRequests,
+            telemetry: buildTelemetry(),
+          };
+        }
+      }
+
       const basket = extractBasketFromSnapshots({
         productSnapshot,
         finalSnapshot,
@@ -611,22 +625,37 @@ export class RealWebQuoteEngine {
     const exactRe = new RegExp(`^${escapeRegex(trimmed)}$`, "i");
     const wordBoundaryRe = new RegExp(`(^|\\b)${escapeRegex(trimmed)}(\\b|$)`, "i");
 
-    // 1. Try <select> dropdowns via selectOption() — exact match first, then word-boundary match.
+    // 1. Try product-area <select> dropdowns via selectOption() — skip nav/currency/qty selects.
     const selects = page.locator("select");
     const selectCount = await selects.count().catch(() => 0);
     for (const matcher of [exactRe, wordBoundaryRe]) {
-      for (let i = 0; i < Math.min(selectCount, 6); i++) {
+      for (let i = 0; i < Math.min(selectCount, 8); i++) {
         const sel = selects.nth(i);
         if (!(await sel.isVisible().catch(() => false))) continue;
-        const optionLabels = await sel
-          .locator("option")
-          .allTextContents()
-          .catch(() => [] as string[]);
-        const matched = optionLabels.find((lbl) => matcher.test(lbl.trim()));
+        const selectMeta = await sel
+          .evaluate(
+            (el, excludedAncestor) => ({
+              disabled: el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true",
+              excluded: Boolean(el.closest(excludedAncestor)),
+              descriptor: `${el.getAttribute("name") || ""} ${el.getAttribute("id") || ""} ${el.getAttribute("aria-label") || ""}`,
+              options: Array.from((el as HTMLSelectElement).options).map((opt) => ({
+                label: (opt.textContent || "").trim(),
+                disabled: opt.disabled,
+              })),
+            }),
+            NON_VARIANT_ANCESTOR_SELECTOR,
+          )
+          .catch(() => undefined);
+        if (!selectMeta || selectMeta.disabled || selectMeta.excluded) continue;
+        if (NON_VARIANT_SELECT_NAME_RE.test(selectMeta.descriptor)) continue;
+
+        const matched = selectMeta.options.find(
+          (opt) => !opt.disabled && opt.label.length > 0 && matcher.test(opt.label),
+        );
         if (matched) {
           try {
-            await sel.selectOption({ label: matched.trim() });
-            return { matched: true, selectedLabel: matched.trim() };
+            await sel.selectOption({ label: matched.label });
+            return { matched: true, selectedLabel: matched.label };
           } catch {
             // Try next control.
           }
@@ -634,16 +663,41 @@ export class RealWebQuoteEngine {
       }
     }
 
-    // 2. Try clickable swatch/radio/button controls — exact match first, then word-boundary match.
+    // 2. Try clickable controls strictly scoped to product option containers (excluding media/gallery/nav chrome).
     for (const matcher of [exactRe, wordBoundaryRe]) {
       const candidates = page.locator('button, label, [role="radio"]');
       const count = await candidates.count().catch(() => 0);
-      for (let i = 0; i < Math.min(count, 60); i++) {
+      for (let i = 0; i < Math.min(count, 80); i++) {
         const el = candidates.nth(i);
         if (!(await el.isVisible().catch(() => false))) continue;
         const text = (await el.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
+        if (!text || text.length > 60) continue;
         if (!matcher.test(text)) continue;
-        if (FORBIDDEN_CLICK_LABEL_PATTERN.test(text)) continue;
+        if (FORBIDDEN_CLICK_LABEL_PATTERN.test(text) || NON_VARIANT_LABEL_RE.test(text)) continue;
+
+        const eligible = await el
+          .evaluate(
+            (node, selectors) => {
+              if (
+                node.hasAttribute("disabled") ||
+                node.getAttribute("aria-disabled") === "true" ||
+                Boolean(node.querySelector("input:disabled"))
+              ) {
+                return false;
+              }
+              if (node.closest(selectors.excluded)) return false;
+              const isRadio =
+                node.getAttribute("role") === "radio" || Boolean(node.querySelector('input[type="radio"]'));
+              return isRadio || Boolean(node.closest(selectors.optionContainer));
+            },
+            {
+              optionContainer: VARIANT_OPTION_CONTAINER_SELECTOR,
+              excluded: NON_VARIANT_ANCESTOR_SELECTOR,
+            },
+          )
+          .catch(() => false);
+        if (!eligible) continue;
+
         try {
           await el.click({ timeout: 3000 });
           return { matched: true, selectedLabel: text };
@@ -973,6 +1027,69 @@ function detectCurrencyFromLines(lines: readonly string[]): string | undefined {
   if (/£|\bGBP\b/i.test(joined)) return "GBP";
   if (/\$|\bUSD\b/i.test(joined)) return "USD";
   return undefined;
+}
+
+const VARIANT_OPTION_CONTAINER_SELECTOR = [
+  "fieldset",
+  '[role="radiogroup"]',
+  '[class*="variant" i]',
+  '[class*="option" i]',
+  '[class*="swatch" i]',
+  '[class*="size" i]',
+  '[class*="color" i]',
+  '[class*="colour" i]',
+  "[data-option]",
+  "[data-variant]",
+  "[data-size]",
+  "[data-color]",
+].join(", ");
+
+const NON_VARIANT_ANCESTOR_SELECTOR = [
+  '[class*="media" i]',
+  '[class*="gallery" i]',
+  '[class*="photo" i]',
+  '[class*="image" i]',
+  '[class*="thumb" i]',
+  '[class*="carousel" i]',
+  '[class*="slider" i]',
+  '[class*="lightbox" i]',
+  "header",
+  "nav",
+  "footer",
+].join(", ");
+
+const NON_VARIANT_SELECT_NAME_RE = /\b(currency|country|locale|language|lang|sort|order|qty|quantity)\b/i;
+
+const NON_VARIANT_LABEL_RE =
+  /\b(photo|image|img|gallery|video|zoom|preview|enlarge|thumbnail|slide)\b|^(view|zoom|open|show|close|hide|read|learn|see|add|buy|shop|share|save|compare|remove|delete|next|prev|previous|back)\b/i;
+
+const CART_VARIANT_LINE_RE = /^(?:variant|size|color|colour|style|option)\s*:\s*(.+)$/i;
+
+/**
+ * Verifies that when cart/checkout explicitly displays a Variant/Size/Color line,
+ * it does not contradict the requested/selected variant.
+ */
+export function verifyCartVariantMatches(
+  snapshot: CompactPageSnapshot,
+  selectedVariant: string,
+  requestedHint: string,
+): { ok: true } | { ok: false; observed: string } {
+  const lines = snapshot.allVisibleLines.length > 0 ? snapshot.allVisibleLines : snapshot.visiblePriceLines;
+  const observed: string[] = [];
+  for (const line of lines) {
+    const match = line.trim().match(CART_VARIANT_LINE_RE);
+    if (match?.[1]) {
+      const value = match[1].trim();
+      if (value) observed.push(value);
+    }
+  }
+  if (observed.length === 0) return { ok: true };
+
+  const expectedTerms = [selectedVariant.trim(), requestedHint.trim()].filter((t) => t.length > 0);
+  const matched = observed.some((val) =>
+    expectedTerms.some((term) => new RegExp(`(^|\\b)${escapeRegex(term)}(\\b|$)`, "i").test(val)),
+  );
+  return matched ? { ok: true } : { ok: false, observed: observed.join(", ") };
 }
 
 function escapeRegex(value: string): string {
