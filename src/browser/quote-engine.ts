@@ -17,10 +17,12 @@ import {
 import {
   cents,
   millis,
+  purchaseId,
   quoteId,
   sessionId,
   type Cents,
   type Millis,
+  type PurchaseId,
   type TenantId,
 } from "../types/money.js";
 import {
@@ -29,7 +31,10 @@ import {
   type CompactPageSnapshot,
 } from "./ax-snapshot.js";
 import { detectPageObstacle } from "./challenge.js";
+import { assertSafeProductUrl, assertSafeUrlWithDns } from "./net-guard.js";
 import { MemoryRecipeCache, type RecipeCache } from "./recipe-cache.js";
+
+export { assertSafeProductUrl, assertSafeUrlWithDns };
 
 export type QuoteStage = "checkout" | "cart" | "product_page";
 
@@ -49,6 +54,7 @@ export type ExplorerRecoveryFn = (params: {
 
 export interface QuoteRunRequest {
   readonly tenantId: TenantId;
+  readonly purchaseId?: PurchaseId;
   readonly productUrl: string;
   readonly shippingCountryCode: string;
   readonly variantHint?: string;
@@ -108,40 +114,6 @@ export function isPaymentSubmitRequest(request: Pick<Request, "method" | "url" |
     return true;
   }
   return false;
-}
-
-export function assertSafeProductUrl(rawUrl: string, allowPrivateNetwork: boolean): URL {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new Error(`Invalid product URL: ${rawUrl}`);
-  }
-
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new Error(`Unsupported URL protocol '${parsed.protocol}' (only http/https allowed).`);
-  }
-
-  if (!allowPrivateNetwork) {
-    const host = parsed.hostname.toLowerCase();
-    const isPrivate =
-      host === "localhost" ||
-      host === "127.0.0.1" ||
-      host === "::1" ||
-      host === "[::1]" ||
-      host.startsWith("10.") ||
-      host.startsWith("192.168.") ||
-      host.startsWith("169.254.") ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
-      host.endsWith(".local") ||
-      host.endsWith(".internal");
-
-    if (isPrivate) {
-      throw new Error(`Refusing private/loopback URL '${host}' without allowPrivateNetwork=true.`);
-    }
-  }
-
-  return parsed;
 }
 
 export class RealWebQuoteEngine {
@@ -212,7 +184,9 @@ export class RealWebQuoteEngine {
     };
 
     try {
-      const parsedUrl = assertSafeProductUrl(req.productUrl, req.allowPrivateNetwork ?? false);
+      const allowPrivate = req.allowPrivateNetwork ?? false;
+      const verifiedHosts = new Set<string>();
+      const parsedUrl = await assertSafeUrlWithDns(req.productUrl, allowPrivate, verifiedHosts);
       const expectedDomain = parsedUrl.hostname;
 
       const lease = this.proxyRouter.acquire(sid, req.shippingCountryCode, req.proxyTier);
@@ -258,10 +232,19 @@ export class RealWebQuoteEngine {
 
       context.on("page", attachMeters);
 
-      // HARD QUOTE-ONLY SAFETY BOUNDARY across ALL pages, iframes, and popups in the context.
+      // HARD QUOTE-ONLY SAFETY & SSRF BOUNDARY across ALL pages, iframes, redirects, and popups.
       await context.route("**/*", async (route) => {
         try {
           const request = route.request();
+
+          if (!allowPrivate) {
+            try {
+              await assertSafeUrlWithDns(request.url(), false, verifiedHosts);
+            } catch {
+              await route.abort("blockedbyclient");
+              return;
+            }
+          }
 
           if (isPaymentSubmitRequest(request)) {
             blockedPaymentRequests++;
@@ -461,6 +444,9 @@ export class RealWebQuoteEngine {
         {
           basket,
           expectedMerchantDomain: expectedDomain,
+          ...(productSnapshot.productMetadata.shopifyDomain
+            ? { expectedShopifyDomain: productSnapshot.productMetadata.shopifyDomain }
+            : {}),
           ...(req.maxTotalCents !== undefined ? { maxTotalCents: req.maxTotalCents } : {}),
           ...(req.allowRecurring !== undefined ? { allowRecurring: req.allowRecurring } : {}),
         },
@@ -483,6 +469,7 @@ export class RealWebQuoteEngine {
       const ttlMs = (req.quoteTtlMs ?? DEFAULT_QUOTE_TTL_MS) as number;
       const quote: Quote = {
         id: quoteId(`qt_${randomUUID()}`),
+        purchaseId: req.purchaseId ?? purchaseId(`pur_${randomUUID()}`),
         tenantId: req.tenantId,
         productUrl: parsedUrl.toString(),
         basket,

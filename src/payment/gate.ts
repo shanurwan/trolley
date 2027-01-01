@@ -10,8 +10,8 @@ import {
   type GuardReport,
   type PaymentAttempt,
 } from "../types/checkout.js";
-import { attemptId, type ApprovalId, type QuoteId, type SessionId } from "../types/money.js";
-import { redactPaymentSecrets, type PaymentProvider } from "./provider.js";
+import { attemptId, type ApprovalId, type AttemptId, type QuoteId, type SessionId } from "../types/money.js";
+import { redactPaymentSecrets, type PaymentExecutionResult, type PaymentProvider } from "./provider.js";
 
 export interface ExecuteGatedPaymentInput {
   readonly quoteId: QuoteId;
@@ -19,9 +19,12 @@ export interface ExecuteGatedPaymentInput {
   /** Re-read live basket right before clicking Pay (catches mutations after card entry). */
   readonly liveBasket: BasketSnapshot;
   readonly expectedMerchantDomain?: string;
+  readonly expectedShopifyDomain?: string;
   readonly sessionId?: SessionId;
   readonly now?: Date;
 }
+
+export type ResumeHandoffResult = Exclude<PaymentExecutionResult, { readonly outcome: "handoff_required" }>;
 
 export type GatedPaymentResult =
   | { readonly ok: true; readonly attempt: PaymentAttempt }
@@ -47,8 +50,10 @@ export type GatedPaymentResult =
  * 2. Live basket SHA-256 hash matches the exact basket the human approved.
  * 3. Every CheckoutGuard (price cap, hidden subscription, scam/domain, item/quantity) passes.
  * 4. Proxy session (if active) is locked so IP cannot rotate mid-payment.
- * 5. Ledger atomically acquires the single allowed payment attempt for this quoteId.
- * 6. Any provider error is scrubbed of card secrets; ambiguous outcomes halt retries permanently.
+ * 5. Ledger atomically acquires the single allowed payment attempt for this purchaseId
+ *    (preventing cross-quote double payment after ambiguous or paused attempts).
+ * 6. Handoff challenges (3-D Secure / OTP / CAPTCHA) save as 'waiting_for_shopper', which blocks
+ *    any second payment while allowing clean resumption via resumeHandoff().
  */
 export class PaymentGate {
   private readonly ledger: LedgerStore;
@@ -98,13 +103,15 @@ export class PaymentGate {
       };
     }
 
-    // Check deterministic guards against the LIVE basket right before payment.
     const guardReport = runGuards(
       {
         basket: input.liveBasket,
         approval,
         ...(input.expectedMerchantDomain !== undefined
           ? { expectedMerchantDomain: input.expectedMerchantDomain }
+          : {}),
+        ...(input.expectedShopifyDomain !== undefined
+          ? { expectedShopifyDomain: input.expectedShopifyDomain }
           : {}),
       },
       this.guards,
@@ -119,7 +126,6 @@ export class PaymentGate {
       };
     }
 
-    // Even if guards passed, any mutation vs. approved basketHash invalidates the human yes.
     const liveHash = computeBasketHash(input.liveBasket);
     if (liveHash !== approval.basketHash || liveHash !== quote.basketHash) {
       return {
@@ -130,7 +136,6 @@ export class PaymentGate {
       };
     }
 
-    // Lock sticky proxy IP before payment begins so IP never swaps mid-charge.
     if (this.proxyRouter && input.sessionId) {
       this.proxyRouter.lockForPayment(input.sessionId);
     }
@@ -138,6 +143,7 @@ export class PaymentGate {
     const id = attemptId(`att_${randomUUID()}`);
     const pendingAttempt: PaymentAttempt = {
       id,
+      purchaseId: quote.purchaseId,
       tenantId: quote.tenantId,
       quoteId: quote.id,
       approvalId: approval.id,
@@ -170,33 +176,10 @@ export class PaymentGate {
         basket: input.liveBasket,
       });
 
-      if (outcome.outcome === "succeeded") {
-        const finalized = await this.ledger.updatePaymentAttempt(id, {
-          status: "succeeded",
-          merchantOrderId: outcome.merchantOrderId,
-          ...(outcome.telemetry !== undefined ? { telemetry: outcome.telemetry } : {}),
-        });
-        return { ok: true, attempt: finalized };
-      }
-
-      if (outcome.outcome === "failed_safe") {
-        const finalized = await this.ledger.updatePaymentAttempt(id, {
-          status: "failed_safe",
-          failureCode: outcome.failureCode,
-          errorMessage: redactPaymentSecrets(outcome.reason),
-          ...(outcome.telemetry !== undefined ? { telemetry: outcome.telemetry } : {}),
-        });
-        return {
-          ok: false,
-          failureCode: "provider_failed",
-          reason: finalized.errorMessage ?? "Payment failed before submission.",
-          attempt: finalized,
-        };
-      }
-
       if (outcome.outcome === "handoff_required") {
-        const finalized = await this.ledger.updatePaymentAttempt(id, {
-          status: "ambiguous",
+        // Save as 'waiting_for_shopper': blocks any second payment while allowing clean resumption.
+        const paused = await this.ledger.updatePaymentAttempt(id, {
+          status: "waiting_for_shopper",
           failureCode: "challenge_required",
           errorMessage: redactPaymentSecrets(
             `Human handoff required (${outcome.challengeType}): ${outcome.reason}`,
@@ -205,26 +188,13 @@ export class PaymentGate {
         return {
           ok: false,
           failureCode: "handoff_required",
-          reason: finalized.errorMessage ?? "Human handoff required.",
-          attempt: finalized,
+          reason: paused.errorMessage ?? "Human handoff required.",
+          attempt: paused,
         };
       }
 
-      // Ambiguous outcome: mark permanently ambiguous so no retry can double-charge.
-      const finalized = await this.ledger.updatePaymentAttempt(id, {
-        status: "ambiguous",
-        failureCode: "ambiguous_payment",
-        errorMessage: redactPaymentSecrets(outcome.reason),
-        ...(outcome.telemetry !== undefined ? { telemetry: outcome.telemetry } : {}),
-      });
-      return {
-        ok: false,
-        failureCode: "ambiguous_payment",
-        reason: finalized.errorMessage ?? "Payment outcome ambiguous; manual order check required.",
-        attempt: finalized,
-      };
+      return await this.finalizeOutcome(id, outcome);
     } catch (err: unknown) {
-      // Uncaught exception during execution is treated as ambiguous (never assume money didn't move).
       const safeMessage = redactPaymentSecrets(err instanceof Error ? err.message : String(err));
       const finalized = await this.ledger.updatePaymentAttempt(id, {
         status: "ambiguous",
@@ -238,6 +208,93 @@ export class PaymentGate {
         attempt: finalized,
       };
     }
+  }
+
+  /**
+   * Resumes a single attempt currently in 'waiting_for_shopper' (e.g., after shopper completes 3-D Secure
+   * or bank OTP). Transitions that exact attempt to 'succeeded', 'failed_safe', or 'ambiguous' without
+   * ever creating a second payment attempt.
+   */
+  async resumeHandoff(params: {
+    attemptId: AttemptId;
+    resolveHandoff: (attempt: PaymentAttempt) => Promise<ResumeHandoffResult>;
+  }): Promise<GatedPaymentResult> {
+    const attempt = await this.ledger.getPaymentAttempt(params.attemptId);
+    if (!attempt) {
+      return {
+        ok: false,
+        failureCode: "approval_invalid",
+        reason: `PaymentAttempt ${params.attemptId} not found.`,
+      };
+    }
+    if (attempt.status !== "waiting_for_shopper") {
+      return {
+        ok: false,
+        failureCode: "duplicate_payment",
+        reason: `Cannot resume attempt ${attempt.id}: current status is '${attempt.status}', expected 'waiting_for_shopper'.`,
+        attempt,
+      };
+    }
+
+    try {
+      const outcome = await params.resolveHandoff(attempt);
+      return await this.finalizeOutcome(attempt.id, outcome);
+    } catch (err: unknown) {
+      const safeMessage = redactPaymentSecrets(err instanceof Error ? err.message : String(err));
+      const finalized = await this.ledger.updatePaymentAttempt(attempt.id, {
+        status: "ambiguous",
+        failureCode: "ambiguous_payment",
+        errorMessage: `Unexpected error while resuming handoff: ${safeMessage}`,
+      });
+      return {
+        ok: false,
+        failureCode: "ambiguous_payment",
+        reason: finalized.errorMessage ?? safeMessage,
+        attempt: finalized,
+      };
+    }
+  }
+
+  private async finalizeOutcome(
+    id: AttemptId,
+    outcome: ResumeHandoffResult,
+  ): Promise<GatedPaymentResult> {
+    if (outcome.outcome === "succeeded") {
+      const finalized = await this.ledger.updatePaymentAttempt(id, {
+        status: "succeeded",
+        merchantOrderId: outcome.merchantOrderId,
+        ...(outcome.telemetry !== undefined ? { telemetry: outcome.telemetry } : {}),
+      });
+      return { ok: true, attempt: finalized };
+    }
+
+    if (outcome.outcome === "failed_safe") {
+      const finalized = await this.ledger.updatePaymentAttempt(id, {
+        status: "failed_safe",
+        failureCode: outcome.failureCode,
+        errorMessage: redactPaymentSecrets(outcome.reason),
+        ...(outcome.telemetry !== undefined ? { telemetry: outcome.telemetry } : {}),
+      });
+      return {
+        ok: false,
+        failureCode: "provider_failed",
+        reason: finalized.errorMessage ?? "Payment failed safely before completion.",
+        attempt: finalized,
+      };
+    }
+
+    const finalized = await this.ledger.updatePaymentAttempt(id, {
+      status: "ambiguous",
+      failureCode: "ambiguous_payment",
+      errorMessage: redactPaymentSecrets(outcome.reason),
+      ...(outcome.telemetry !== undefined ? { telemetry: outcome.telemetry } : {}),
+    });
+    return {
+      ok: false,
+      failureCode: "ambiguous_payment",
+      reason: finalized.errorMessage ?? "Payment outcome ambiguous; manual order check required.",
+      attempt: finalized,
+    };
   }
 }
 

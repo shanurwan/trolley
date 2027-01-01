@@ -6,6 +6,7 @@ import {
   type AttemptId,
   type Cents,
   type Millis,
+  type PurchaseId,
   type QuoteId,
   type TenantId,
 } from "./money.js";
@@ -85,6 +86,7 @@ export interface GuardReport {
 
 export interface Quote {
   readonly id: QuoteId;
+  readonly purchaseId: PurchaseId;
   readonly tenantId: TenantId;
   readonly productUrl: string;
   readonly basket: BasketSnapshot;
@@ -113,6 +115,7 @@ export interface Approval {
 
 export type PaymentAttemptStatus =
   | "pending"
+  | "waiting_for_shopper"
   | "succeeded"
   | "failed_safe"
   | "ambiguous"
@@ -131,6 +134,7 @@ export interface RunTelemetry {
 
 export interface PaymentAttempt {
   readonly id: AttemptId;
+  readonly purchaseId: PurchaseId;
   readonly tenantId: TenantId;
   readonly quoteId: QuoteId;
   readonly approvalId: ApprovalId;

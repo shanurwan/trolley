@@ -8,6 +8,8 @@ export interface GuardContext {
   readonly approval?: Approval;
   /** Optional allowlist of expected merchant domains (e.g. from user's starting URL). */
   readonly expectedMerchantDomain?: string;
+  /** Exact myshopify.com store domain captured from the merchant's own product page (never wildcard). */
+  readonly expectedShopifyDomain?: string;
 }
 
 /**

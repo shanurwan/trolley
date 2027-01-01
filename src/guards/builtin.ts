@@ -135,7 +135,7 @@ export const subscriptionTrapGuard: CheckoutGuard = {
 export const scamTrustGuard: CheckoutGuard = {
   id: "scam-trust",
   description: "Flags insecure URLs, punycode lookalike domains, unexpected domain switches, and extreme fee surges.",
-  check({ basket, expectedMerchantDomain }) {
+  check({ basket, expectedMerchantDomain, expectedShopifyDomain }) {
     let parsedUrl: URL;
     try {
       parsedUrl = new URL(basket.checkoutUrl);
@@ -172,10 +172,11 @@ export const scamTrustGuard: CheckoutGuard = {
     if (expectedMerchantDomain) {
       const expected = expectedMerchantDomain.toLowerCase().replace(/^www\./, "");
       const actual = parsedUrl.hostname.toLowerCase().replace(/^www\./, "");
+      const expectedShopify = expectedShopifyDomain?.toLowerCase().replace(/^www\./, "");
       const hostedCheckoutTrusted =
         actual === "checkout.stripe.com" ||
-        actual.endsWith(".myshopify.com") ||
-        actual === "shop.app";
+        actual === "shop.app" ||
+        (expectedShopify !== undefined && actual === expectedShopify);
 
       if (actual !== expected && !actual.endsWith(`.${expected}`) && !hostedCheckoutTrusted) {
         return {
@@ -183,7 +184,7 @@ export const scamTrustGuard: CheckoutGuard = {
           verdict: "block",
           failureCode: "scam_risk",
           reason: `Checkout redirected to unexpected domain '${actual}' (expected '${expected}').`,
-          evidence: { expected, actual },
+          evidence: { expected, actual, ...(expectedShopify ? { expectedShopify } : {}) },
         };
       }
     }

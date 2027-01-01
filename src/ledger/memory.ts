@@ -1,12 +1,12 @@
 import type { Approval, PaymentAttempt, Quote } from "../types/checkout.js";
-import type { ApprovalId, AttemptId, QuoteId } from "../types/money.js";
+import type { ApprovalId, AttemptId, PurchaseId, QuoteId } from "../types/money.js";
 import { DuplicatePaymentError, type LedgerStore, type UpdateAttemptInput } from "./store.js";
 
-const BLOCKING_STATUSES = new Set(["pending", "succeeded", "ambiguous"]);
+const BLOCKING_STATUSES = new Set(["pending", "waiting_for_shopper", "succeeded", "ambiguous"]);
 
 /**
  * Zero-dependency local transactional ledger enforcing the exact same
- * partial-unique at-most-once payment invariant as db/schema.sql.
+ * partial-unique at-most-once payment invariant per purchaseId as db/schema.sql.
  */
 export class InMemoryLedgerStore implements LedgerStore {
   private readonly quotes = new Map<QuoteId, Quote>();
@@ -30,13 +30,16 @@ export class InMemoryLedgerStore implements LedgerStore {
   }
 
   async acquirePaymentAttempt(attempt: PaymentAttempt): Promise<void> {
-    // Synchronous check-and-insert inside JS single turn mirrors Postgres partial unique index.
     for (const existing of this.attempts.values()) {
-      if (existing.quoteId === attempt.quoteId && BLOCKING_STATUSES.has(existing.status)) {
-        throw new DuplicatePaymentError(attempt.quoteId, existing);
+      if (existing.purchaseId === attempt.purchaseId && BLOCKING_STATUSES.has(existing.status)) {
+        throw new DuplicatePaymentError(attempt.purchaseId, existing);
       }
     }
     this.attempts.set(attempt.id, attempt);
+  }
+
+  async getPaymentAttempt(id: AttemptId): Promise<PaymentAttempt | undefined> {
+    return this.attempts.get(id);
   }
 
   async updatePaymentAttempt(id: AttemptId, update: UpdateAttemptInput): Promise<PaymentAttempt> {
@@ -60,5 +63,9 @@ export class InMemoryLedgerStore implements LedgerStore {
 
   async listPaymentAttempts(quoteId: QuoteId): Promise<readonly PaymentAttempt[]> {
     return [...this.attempts.values()].filter((a) => a.quoteId === quoteId);
+  }
+
+  async listPaymentAttemptsByPurchase(purchaseId: PurchaseId): Promise<readonly PaymentAttempt[]> {
+    return [...this.attempts.values()].filter((a) => a.purchaseId === purchaseId);
   }
 }
