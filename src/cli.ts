@@ -7,6 +7,7 @@ import { BENCHMARK_STORES } from "./browser/stores.js";
 import { runGuards } from "./guards/runner.js";
 import { InMemoryLedgerStore } from "./ledger/memory.js";
 import { createTrolleyMcpServer } from "./mcp/server.js";
+import { formatProxyBenchmarkMarkdown, runProxyTierBenchmark } from "./proxy/benchmark.js";
 import { proxyPoolFromEnv, ProxyRouter, type ProxyTier } from "./proxy/router.js";
 import { BasketSnapshotSchema } from "./types/checkout.js";
 import { cents, dollarsToCents, formatCents, tenantId, watchId } from "./types/money.js";
@@ -14,7 +15,7 @@ import { evaluatePriceObservation } from "./watchers/price-watcher.js";
 
 const [, , command, ...rest] = process.argv;
 const VALID_TIERS = new Set<ProxyTier>(["direct", "isp", "residential"]);
-const VALUE_FLAGS = new Set(["--country", "--max", "--variant", "--tier"]);
+const VALUE_FLAGS = new Set(["--country", "--max", "--variant", "--tier", "--tiers"]);
 
 function parseArgs(args: readonly string[]): {
   positional: string[];
@@ -59,6 +60,8 @@ Commands:
                           Navigate a real store (strictly quote-only), run guards, and print landed total
   trolley gym [--live] [--tier direct|isp|residential]
                           Run the 5-store worldwide quote benchmark corpus (quote-only)
+  trolley bench-proxy [--tiers direct,isp,residential] [--live]
+                          Compare Direct vs ISP vs Residential proxy tiers across the 5-store corpus
   trolley guards --demo   Run built-in checkout guards on a sneaky subscription + fee trap
   trolley watch  --demo   Compare a fake "20% off + shipping jump" promo vs a real landed drop
   trolley mcp             Start Trolley MCP server over stdio`);
@@ -176,6 +179,44 @@ Commands:
     }
 
     console.log(JSON.stringify({ runAt: new Date().toISOString(), results: rows }, null, 2));
+    return;
+  }
+
+  if (command === "bench-proxy") {
+    const proxyRouter = new ProxyRouter(proxyPoolFromEnv());
+    const tiersRaw = flags.get("--tiers");
+    const requestedTiers: ProxyTier[] =
+      typeof tiersRaw === "string"
+        ? tiersRaw.split(",").map((s) => {
+            const t = parseTier(s.trim());
+            if (!t) throw new Error(`Invalid tier: ${s}`);
+            return t;
+          })
+        : [...proxyRouter.availableTiers()];
+
+    if (!flags.has("--live")) {
+      console.log(
+        JSON.stringify(
+          {
+            note: "Pass --live to run Direct/ISP/Residential benchmarks across the 5-store corpus.",
+            configuredTiers: proxyRouter.availableTiers(),
+            requestedTiers,
+            stores: BENCHMARK_STORES.map((s) => s.domain),
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
+    const report = await runProxyTierBenchmark({
+      proxyRouter,
+      targets: BENCHMARK_STORES,
+      tiers: requestedTiers,
+    });
+    console.log(formatProxyBenchmarkMarkdown(report));
+    console.log("\n" + JSON.stringify(report, null, 2));
     return;
   }
 
