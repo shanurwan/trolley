@@ -1,0 +1,36 @@
+name: PR Guardrail Gate
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, labeled, unlabeled, reopened]
+
+jobs:
+  slop-gate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run deterministic PR diff & invariant precheck
+        env:
+          ALLOW_LARGE_PR: ${{ contains(github.event.pull_request.labels.*.name, 'large-pr-approved') && '1' || '0' }}
+        run: node scripts/precheck.mjs --diff origin/${{ github.base_ref }}
+      - name: Verify PR description includes Summary, Verification, and Known Limits
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          node -e '
+            const body = process.env.PR_BODY || "";
+            const missing = [];
+            if (!/##\s*Summary/i.test(body)) missing.push("## Summary");
+            if (!/##\s*Verification/i.test(body)) missing.push("## Verification");
+            if (!/##\s*Known\s+Limits/i.test(body)) missing.push("## Known Limits");
+            if (missing.length > 0) {
+              console.error("PR description missing required sections:", missing.join(", "));
+              process.exit(1);
+            }
+            console.log("PR template sections verified.");
+          '
