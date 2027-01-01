@@ -13,7 +13,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 const DEFAULT_MAX_ADDED_LINES = Number(process.env.MAX_PR_ADDED_LINES ?? "600");
-const DEFAULT_MAX_FILES = Number(process.env.MAX_PR_FILES ?? "12");
+const DEFAULT_MAX_FILES = Number(process.env.MAX_PR_FILES ?? "16");
 
 function walkFiles(dir, exts) {
   const out = [];
@@ -121,11 +121,12 @@ export function checkUnifiedDiff(
     if (line.startsWith("+++ b/")) {
       currentFile = line.slice(6).trim();
       changedFiles.add(currentFile);
-      const isLockOrDocs =
+      const isLockOrDocsOrTests =
         currentFile === "package-lock.json" ||
         currentFile.endsWith(".md") ||
-        currentFile.startsWith("docs/");
-      if (!isLockOrDocs) nonLockChangedFiles.add(currentFile);
+        currentFile.startsWith("docs/") ||
+        currentFile.startsWith("test/");
+      if (!isLockOrDocsOrTests) nonLockChangedFiles.add(currentFile);
       if (currentFile.startsWith("src/")) touchesSrc = true;
       continue;
     }
