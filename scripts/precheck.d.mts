@@ -1,3 +1,8 @@
+export function stripComments(
+  source: string,
+  opts?: { stripStrings?: boolean },
+): string;
+
 export function checkRepository(rootDir?: string): {
   failures: string[];
   depsChecked: number;
@@ -7,9 +12,11 @@ export function checkRepository(rootDir?: string): {
 export function checkUnifiedDiff(
   diffText: string,
   opts?: {
-    maxAddedLines: number;
-    maxFiles: number;
-    allowLargePr: boolean;
+    maxAddedLines?: number;
+    maxFiles?: number;
+    allowLargePr?: boolean;
+    allowTestDeletion?: boolean;
+    filePairs?: ReadonlyMap<string, { base?: string; head?: string }>;
   },
 ): {
   failures: string[];
