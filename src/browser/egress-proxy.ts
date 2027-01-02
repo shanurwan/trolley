@@ -66,6 +66,7 @@ export class EgressGuardProxy {
       socket.destroy();
       return;
     }
+    if (this.activeSockets.has(socket)) return;
     this.activeSockets.add(socket);
     socket.once("close", () => this.activeSockets.delete(socket));
   }

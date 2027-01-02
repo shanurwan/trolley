@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createServer, type Server } from "node:http";
+import { createServer, request as httpRequest, type Server } from "node:http";
 import { connect as tcpConnect, createServer as createTcpServer, type AddressInfo } from "node:net";
 import test from "node:test";
 import { EgressGuardProxy } from "../src/browser/egress-proxy.js";
@@ -226,5 +226,44 @@ test("Resetting CONNECT tunnels mid-DNS lookup never throws an uncaught ECONNRES
     assert.equal(uncaught.length, 0);
   } finally {
     process.off("uncaughtException", onUncaught);
+  }
+});
+
+test("Reusing keep-alive sockets through EgressGuardProxy never emits MaxListenersExceededWarning", async () => {
+  const target = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/plain", connection: "keep-alive" });
+    res.end("ok");
+  });
+  const { origin } = await listen(target, "127.0.0.1");
+  const proxy = new EgressGuardProxy({ allowedTestOrigins: new Set([origin]) });
+  const proxyPort = Number(new URL(await proxy.start()).port);
+
+  const warnings: string[] = [];
+  const onWarn = (w: Error) => warnings.push(`${w.name}: ${w.message}`);
+  process.on("warning", onWarn);
+
+  try {
+    for (let i = 0; i < 20; i++) {
+      await new Promise<void>((resolve, reject) => {
+        const req = httpRequest(
+          { host: "127.0.0.1", port: proxyPort, path: `${origin}/ping?i=${i}`, method: "GET" },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve());
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+    }
+    assert.equal(
+      warnings.filter((w) => w.includes("MaxListenersExceededWarning")).length,
+      0,
+      `Unexpected listener warnings: ${warnings.join("; ")}`,
+    );
+  } finally {
+    process.off("warning", onWarn);
+    await proxy.close();
+    closeHttp(target);
   }
 });
