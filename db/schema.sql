@@ -56,6 +56,13 @@ CREATE TABLE IF NOT EXISTS payment_attempts (
   updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Idempotent upgrade path for databases initialized before product_key existed.
+ALTER TABLE payment_attempts ADD COLUMN IF NOT EXISTS product_key TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_payment_attempts_tenant_product_active
+  ON payment_attempts (tenant_id, product_key, created_at DESC)
+  WHERE product_key IS NOT NULL AND status IN ('pending', 'waiting_for_shopper', 'ambiguous');
+
 -- Hard at-most-once payment invariant enforced at the database layer:
 -- At most one active, paused-for-shopper, succeeded, or ambiguous attempt may exist per purchase_id
 -- (even across re-quotes of the same purchase intent).
