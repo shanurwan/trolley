@@ -146,6 +146,8 @@ export interface PaymentAttempt {
   readonly tenantId: TenantId;
   readonly quoteId: QuoteId;
   readonly approvalId: ApprovalId;
+  /** Canonical product URL key (tracking params stripped) for cross-quote race locking. */
+  readonly productKey?: string;
   readonly status: PaymentAttemptStatus;
   readonly provider: string;
   readonly amountCents: Cents;
@@ -185,4 +187,33 @@ export function computeBasketHash(basket: BasketSnapshot): string {
   };
 
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
+const TRACKING_PARAM_RE = /^(utm_[a-z0-9_]+|fbclid|gclid|msclkid|mc_cid|mc_eid|ref|ref_src|igsh|_ga|_gl|syclid|yclid|spm)$/i;
+
+/**
+ * Normalizes a product URL for cross-quote duplicate-payment checks:
+ * lowercases scheme/host, drops default port and fragment, trims trailing slash,
+ * strips common tracking query parameters (?utm_source=...), and sorts remaining params.
+ */
+export function canonicalizeProductUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.hash = "";
+    const kept: Array<[string, string]> = [];
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (!TRACKING_PARAM_RE.test(k)) {
+        kept.push([k, v]);
+      }
+    }
+    kept.sort(([ak, av], [bk, bv]) => (ak === bk ? av.localeCompare(bv) : ak.localeCompare(bk)));
+    parsed.search = "";
+    for (const [k, v] of kept) {
+      parsed.searchParams.append(k, v);
+    }
+    const pathname = parsed.pathname.length > 1 ? parsed.pathname.replace(/\/+$/, "") : parsed.pathname;
+    return `${parsed.protocol}//${parsed.host.toLowerCase()}${pathname}${parsed.search}`;
+  } catch {
+    return rawUrl.trim();
+  }
 }

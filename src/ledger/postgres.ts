@@ -23,16 +23,30 @@ import {
 } from "../types/money.js";
 import { DuplicatePaymentError, type LedgerStore, type UpdateAttemptInput } from "./store.js";
 
+export interface PostgresClientLike {
+  query(text: string, values?: readonly unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
+  release(): void;
+}
+
+export interface PostgresPoolLike {
+  connect(): Promise<PostgresClientLike>;
+  query(text: string, values?: readonly unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
+  end(): Promise<void>;
+}
+
 /**
  * Production PostgreSQL ledger backed by db/schema.sql.
  * Relies on uq_payment_attempts_one_non_safe_per_purchase for race-proof at-most-once payment
  * even across re-quotes of the same purchase intent.
  */
 export class PostgresLedgerStore implements LedgerStore {
-  private readonly pool: pg.Pool;
+  private readonly pool: PostgresPoolLike;
 
-  constructor(connectionString: string) {
-    this.pool = new pg.Pool({ connectionString });
+  constructor(connectionStringOrPool: string | PostgresPoolLike) {
+    this.pool =
+      typeof connectionStringOrPool === "string"
+        ? new pg.Pool({ connectionString: connectionStringOrPool })
+        : connectionStringOrPool;
   }
 
   async close(): Promise<void> {
@@ -130,18 +144,43 @@ export class PostgresLedgerStore implements LedgerStore {
   }
 
   async acquirePaymentAttempt(attempt: PaymentAttempt): Promise<void> {
+    const client = await this.pool.connect();
     try {
-      await this.pool.query(
+      await client.query("BEGIN");
+
+      if (attempt.productKey) {
+        // Transaction-scoped 64-bit advisory lock serializes concurrent payments for the same shopper + product
+        // even when they carry different purchaseId values (Issue #2).
+        const lockKey = `${attempt.tenantId}:${attempt.productKey}`;
+        await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [lockKey]);
+
+        const existingRes = await client.query(
+          `SELECT * FROM payment_attempts
+           WHERE tenant_id = $1
+             AND product_key = $2
+             AND status IN ('pending', 'waiting_for_shopper', 'ambiguous')
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [attempt.tenantId, attempt.productKey],
+        );
+        const existingRow = existingRes.rows[0];
+        if (existingRow) {
+          throw new DuplicatePaymentError(attempt.purchaseId, mapAttemptRow(existingRow));
+        }
+      }
+
+      await client.query(
         `INSERT INTO payment_attempts (
-          id, purchase_id, tenant_id, quote_id, approval_id, status, provider,
+          id, purchase_id, tenant_id, quote_id, approval_id, product_key, status, provider,
           amount_cents, currency, telemetry_json, created_at, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
         [
           attempt.id,
           attempt.purchaseId,
           attempt.tenantId,
           attempt.quoteId,
           attempt.approvalId,
+          attempt.productKey ?? null,
           attempt.status,
           attempt.provider,
           attempt.amountCents,
@@ -151,22 +190,35 @@ export class PostgresLedgerStore implements LedgerStore {
           attempt.updatedAt,
         ],
       );
+      await client.query("COMMIT");
     } catch (err: unknown) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackErr: unknown) {
+        // Ignore secondary rollback failure while rethrowing the primary transaction error.
+        void rollbackErr;
+      }
+      if (err instanceof DuplicatePaymentError) throw err;
       const pgCode = (err as { code?: string }).code;
       if (pgCode === "23505") {
-        const attempts = await this.listPaymentAttemptsByPurchase(attempt.purchaseId);
-        const blocking = attempts.find(
-          (a) =>
-            a.status === "pending" ||
-            a.status === "waiting_for_shopper" ||
-            a.status === "succeeded" ||
-            a.status === "ambiguous",
+        // Reuse the already-held client after ROLLBACK so concurrent 23505 retries > poolSize
+        // never request a second pool connection and deadlock the pool.
+        const existingRes = await client.query(
+          `SELECT * FROM payment_attempts
+           WHERE purchase_id = $1
+             AND status IN ('pending', 'waiting_for_shopper', 'succeeded', 'ambiguous')
+           ORDER BY created_at ASC
+           LIMIT 1`,
+          [attempt.purchaseId],
         );
-        if (blocking) {
-          throw new DuplicatePaymentError(attempt.purchaseId, blocking);
+        const blockingRow = existingRes.rows[0];
+        if (blockingRow) {
+          throw new DuplicatePaymentError(attempt.purchaseId, mapAttemptRow(blockingRow));
         }
       }
       throw err;
+    } finally {
+      client.release();
     }
   }
 
@@ -243,6 +295,7 @@ function mapAttemptRow(row: Record<string, unknown>): PaymentAttempt {
     tenantId: tenantId(row.tenant_id as string),
     quoteId: quoteId(row.quote_id as string),
     approvalId: approvalId(row.approval_id as string),
+    ...(row.product_key ? { productKey: row.product_key as string } : {}),
     status: row.status as PaymentAttemptStatus,
     provider: row.provider as string,
     amountCents: cents(Number(row.amount_cents)),
