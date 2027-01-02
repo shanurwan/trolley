@@ -1,11 +1,11 @@
-name: PR Guardrail Gate
+name: PR Policy Checks
 
 on:
   pull_request:
     types: [opened, edited, synchronize, labeled, unlabeled, reopened]
 
 jobs:
-  slop-gate:
+  pr-policy-checks:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

@@ -51,7 +51,7 @@ test("checkRepository catches unused deps, page.route, wildcard myshopify, and s
     cpSync("package.json", join(dir, "package.json"));
     cpSync("README.md", join(dir, "README.md"));
 
-    // Inject 3 real slop regressions into the temp copy.
+    // Inject 3 real invariant regressions into the temp copy.
     const pkg = JSON.parse(execFileSync(process.execPath, ["-e", `console.log(require('fs').readFileSync(${JSON.stringify(join(dir, "package.json"))},'utf8'))`], { encoding: "utf8" }));
     pkg.dependencies["left-pad-unused"] = "^1.0.0";
     writeFileSync(join(dir, "package.json"), JSON.stringify(pkg, null, 2), "utf8");
