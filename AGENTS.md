@@ -16,6 +16,7 @@ Trolley is built by a human tech lead orchestrating a focused team of AI agents 
 2. Test on real Postgres, not only in memory.
 3. Write in the PR what you didn't test.
 4. One bug per PR.
+5. Name commits, branches, PRs, workflows, and CI checks after what they do—never after casual chat wording or milestone labels.
 
 ## Agent Team Roles
 

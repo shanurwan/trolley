@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * Zero-cost deterministic anti-slop PR & repo gate (`npm run precheck`).
+ * Zero-cost deterministic PR policy and static invariant check (`npm run precheck`).
  *
  * Modes:
  *   node scripts/precheck.mjs                    # Full-repo static invariant & dep checks
- *   node scripts/precheck.mjs --diff origin/main # Full-repo checks + PR diff slop checks
+ *   node scripts/precheck.mjs --diff origin/main # Full-repo checks + PR diff policy checks
  *
- * Catches mechanical slop in <1s for $0 before spending LLM reviewer or human time.
+ * Catches invariant regressions, missing tests, and oversized diffs in <1s before human review.
  */
 import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
@@ -91,7 +91,7 @@ export function checkRepository(rootDir = ".") {
 }
 
 /**
- * Pure diff validator (easy to unit-test and benchmark on synthetic slop diffs in agent-evals).
+ * Pure diff validator (unit-tested and benchmarked against synthetic PR diffs).
  */
 export function checkUnifiedDiff(
   diffText,
