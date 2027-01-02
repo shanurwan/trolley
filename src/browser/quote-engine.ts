@@ -324,6 +324,7 @@ export class RealWebQuoteEngine {
       const cachedRecipe = await this.recipes.get(expectedDomain);
 
       let selectedVariant: string | undefined;
+      let selectedVariantAxis: string | undefined;
       let siblingVariants: readonly string[] = [];
       if (req.variantHint) {
         const variantResult = await this.trySelectVariant(page, req.variantHint);
@@ -338,6 +339,7 @@ export class RealWebQuoteEngine {
           };
         }
         selectedVariant = variantResult.selectedLabel;
+        selectedVariantAxis = variantResult.axis;
         siblingVariants = variantResult.siblingLabels;
       }
 
@@ -452,6 +454,7 @@ export class RealWebQuoteEngine {
           selectedVariant,
           req.variantHint,
           siblingVariants,
+          selectedVariantAxis,
         );
         if (!variantCheck.ok) {
           return {
@@ -629,7 +632,9 @@ export class RealWebQuoteEngine {
   private async trySelectVariant(
     page: Page,
     variantHint: string,
-  ): Promise<{ matched: true; selectedLabel: string; siblingLabels: readonly string[] } | { matched: false }> {
+  ): Promise<
+    { matched: true; selectedLabel: string; siblingLabels: readonly string[]; axis?: string } | { matched: false }
+  > {
     const trimmed = variantHint.trim();
     if (!trimmed) return { matched: false };
 
@@ -662,6 +667,7 @@ export class RealWebQuoteEngine {
             !opt.disabled &&
             opt.label.length > 0 &&
             !NON_VARIANT_LABEL_RE.test(opt.label) &&
+            !UNAVAILABLE_VARIANT_RE.test(opt.label) &&
             matchesVariantOptionLabel(opt.label, trimmed, mode),
         );
         if (matched) {
@@ -675,7 +681,8 @@ export class RealWebQuoteEngine {
                   lbl.toLowerCase() !== matched.label.toLowerCase() &&
                   !/^(choose|select|pick)\b/i.test(lbl),
               );
-            return { matched: true, selectedLabel: matched.label, siblingLabels };
+            const axis = inferVariantAxis(selectMeta.descriptor);
+            return { matched: true, selectedLabel: matched.label, siblingLabels, ...(axis ? { axis } : {}) };
           } catch {
             // Try next control.
           }
@@ -693,37 +700,47 @@ export class RealWebQuoteEngine {
         const text = (await el.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
         if (!text || text.length > 60) continue;
         if (!matchesVariantOptionLabel(text, trimmed, mode)) continue;
-        if (FORBIDDEN_CLICK_LABEL_PATTERN.test(text) || NON_VARIANT_LABEL_RE.test(text)) continue;
+        if (
+          FORBIDDEN_CLICK_LABEL_PATTERN.test(text) ||
+          NON_VARIANT_LABEL_RE.test(text) ||
+          UNAVAILABLE_VARIANT_RE.test(text)
+        ) {
+          continue;
+        }
 
         const evalInfo = await el
           .evaluate(
             (node, selectors) => {
+              const cls = `${node.className || ""} ${node.getAttribute("aria-label") || ""}`;
               if (
                 node.hasAttribute("disabled") ||
                 node.getAttribute("aria-disabled") === "true" ||
-                Boolean(node.querySelector("input:disabled"))
+                Boolean(node.querySelector("input:disabled")) ||
+                /\b(sold[-_]?out|out[-_]?of[-_]?stock|unavailable)\b/i.test(cls)
               ) {
-                return { eligible: false, siblings: [] as string[] };
+                return { eligible: false, siblings: [] as string[], hint: "" };
               }
-              if (node.closest(selectors.excluded)) return { eligible: false, siblings: [] as string[] };
+              if (node.closest(selectors.excluded)) return { eligible: false, siblings: [] as string[], hint: "" };
               const container = node.closest(selectors.optionContainer);
               const isRadio =
                 node.getAttribute("role") === "radio" || Boolean(node.querySelector('input[type="radio"]'));
-              if (!isRadio && !container) return { eligible: false, siblings: [] as string[] };
+              if (!isRadio && !container) return { eligible: false, siblings: [] as string[], hint: "" };
               const scope = container ?? node.parentElement;
+              const legend = scope?.querySelector("legend")?.textContent || "";
+              const hint = `${legend} ${scope?.className || ""} ${scope?.getAttribute("aria-label") || ""} ${scope?.getAttribute("data-option") || ""}`;
               const siblings = scope
                 ? Array.from(scope.querySelectorAll('button, label, [role="radio"]'))
                     .map((n) => ((n as HTMLElement).innerText || n.textContent || "").replace(/\s+/g, " ").trim())
                     .filter((t) => t.length > 0 && t.length <= 60)
                 : [];
-              return { eligible: true, siblings };
+              return { eligible: true, siblings, hint };
             },
             {
               optionContainer: VARIANT_OPTION_CONTAINER_SELECTOR,
               excluded: NON_VARIANT_ANCESTOR_SELECTOR,
             },
           )
-          .catch(() => ({ eligible: false, siblings: [] as string[] }));
+          .catch(() => ({ eligible: false, siblings: [] as string[], hint: "" }));
         if (!evalInfo.eligible) continue;
 
         try {
@@ -734,7 +751,8 @@ export class RealWebQuoteEngine {
               !FORBIDDEN_CLICK_LABEL_PATTERN.test(lbl) &&
               !NON_VARIANT_LABEL_RE.test(lbl),
           );
-          return { matched: true, selectedLabel: text, siblingLabels };
+          const axis = inferVariantAxis(evalInfo.hint);
+          return { matched: true, selectedLabel: text, siblingLabels, ...(axis ? { axis } : {}) };
         } catch {
           // Try next match.
         }
@@ -1113,17 +1131,33 @@ const NON_VARIANT_SELECT_NAME_RE = /\b(currency|country|locale|language|lang|sor
 const NON_VARIANT_LABEL_RE =
   /\b(photo|image|img|gallery|video|zoom|preview|enlarge|thumbnail|slide|parcel|shipping|delivery|courier)\b|^(view|zoom|open|show|close|hide|read|learn|see|add|buy|shop|share|save|compare|remove|delete|next|prev|previous|back)\b/i;
 
+const UNAVAILABLE_VARIANT_RE = /\b(unavailable|sold\s*out|out\s*of\s*stock|backorder(?:ed)?|notify\s+me)\b/i;
+
 const SIZE_MODIFIER_PREFIX_RE =
-  /\b(?:x+|2x|3x|4x|extra|super|ultra|semi|half|quarter|mini|micro|petite|plus|big)\s+$/i;
+  /\b(?:x+|2x|3x|4x|extra|super|ultra|semi|half|quarter|mini|micro|petite|plus|big)(?:\s+|\s*[/(-]\s*)$/i;
 
-const SIZE_MODIFIER_SUFFIX_RE = /^\s+(?:tall|petite|plus|wide|narrow|short|long|slim)\b/i;
+const SIZE_MODIFIER_SUFFIX_RE = /^(?:\s+|\s*[/(-]\s*)(?:tall|petite|plus|wide|narrow|short|long|slim)\b/i;
 
-const CART_VARIANT_LINE_RE = /^(?:variant|size|color|colour|style|option)\s*:\s*(.+)$/i;
-const CART_VARIANT_HEADER_RE = /^(?:variant|size|color|colour|style|option)\s*:?$/i;
+const CART_VARIANT_LINE_RE = /^(variant|size|color|colour|style|option)\s*:\s*(.+)$/i;
+const CART_VARIANT_SPACE_LINE_RE =
+  /^(variant|size|color|colour|style|option)\s+(?!(?:guide|chart|table|info|is|of|for|and|or|to|with|options?|selector)\b)(.{1,40})$/i;
+const CART_VARIANT_HEADER_RE = /^(variant|size|color|colour|style|option)\s*:?$/i;
+
+function inferVariantAxis(descriptor: string): string | undefined {
+  if (/\bsize/i.test(descriptor)) return "size";
+  if (/\bcolou?r/i.test(descriptor)) return "color";
+  if (/\bstyle/i.test(descriptor)) return "style";
+  return undefined;
+}
+
+function normalizeAxis(raw: string): string {
+  const lower = raw.toLowerCase();
+  return lower === "colour" ? "color" : lower;
+}
 
 /**
  * Matches a variant option label against a requested hint without letting hyphenated or
- * size-modified labels ("X-Large", "Extra Large", "Large-Tall") match plain "Large".
+ * size-modified labels ("X-Large", "Extra Large", "Large-Tall", "Large / Tall") match plain "Large".
  */
 export function matchesVariantOptionLabel(
   rawLabel: string,
@@ -1137,15 +1171,15 @@ export function matchesVariantOptionLabel(
   const escaped = escapeRegex(hint);
   if (new RegExp(`^${escaped}$`, "i").test(label)) return true;
 
-  // Strip trailing price/stock badges such as "Large ($28.00)" or "Large - In Stock".
+  // Strip trailing price/in-stock badges such as "Large ($28.00)" or "Large - In Stock" (never out-of-stock!).
   const stripped = label
-    .replace(/\s*\([^)]*(?:[$€£¥]|stock|sold|available)[^)]*\)\s*$/i, "")
-    .replace(/\s*[-–—]\s*(?:in stock|out of stock|sold out|\+?[$€£¥]\d[\d.,]*)\s*$/i, "")
+    .replace(/\s*\([^)]*(?:[$€£¥]|in\s+stock|available)[^)]*\)\s*$/i, "")
+    .replace(/\s*[-–—]\s*(?:in stock|\+?[$€£¥]\d[\d.,]*)\s*$/i, "")
     .trim();
   if (new RegExp(`^${escaped}$`, "i").test(stripped)) return true;
   if (mode === "exact") return false;
 
-  // Hyphen-aware standalone match: rejects "X-Large", "XX-Large", "Large-Tall".
+  // Hyphen-aware standalone match: rejects "X-Large", "XX-Large", "Large-Tall", "Large / Tall".
   const re = new RegExp(`(?<![A-Za-z0-9-])${escaped}(?![A-Za-z0-9-])`, "ig");
   for (const m of label.matchAll(re)) {
     const start = m.index ?? 0;
@@ -1160,7 +1194,9 @@ export function matchesVariantOptionLabel(
 
 /**
  * Verifies cart/checkout variant text against the requested/selected variant and sibling options:
- * - Catches same-line ("Size: Small"), two-line ("Size\nSmall"), and inline ("Mug - Small") mismatches.
+ * - Catches same-line ("Size: Small"), table-tab ("Size\tSmall"), two-line ("Size\nSmall"),
+ *   and inline/Shopify ("Mug - Small", "Small / Matte Black") mismatches.
+ * - Ignores unrelated explicit axes ("Color: Matte Black" when a Size was selected).
  * - Returns `confirmed: true` when cart text confirms the variant, `confirmed: false` when cart omits it.
  */
 export function verifyCartVariantMatches(
@@ -1168,42 +1204,53 @@ export function verifyCartVariantMatches(
   selectedVariant: string,
   requestedHint: string,
   siblingLabels: readonly string[] = [],
+  selectedAxis?: string,
 ): { ok: true; confirmed: boolean } | { ok: false; observed: string } {
   const lines = snapshot.allVisibleLines.length > 0 ? snapshot.allVisibleLines : snapshot.visiblePriceLines;
   const expectedTerms = [selectedVariant.trim(), requestedHint.trim()].filter((t) => t.length > 0);
   const matchesExpected = (val: string) =>
     expectedTerms.some((term) => matchesVariantOptionLabel(val, term, "standalone"));
 
-  // 1. Explicit labeled lines: same-line ("Size: Small") and two-line ("Size" / "Small").
-  const labeledValues: string[] = [];
+  // 1. Explicit labeled lines: "Size: Small", table-collapsed "Size Small", and two-line "Size" / "Small".
+  const labeledEntries: Array<{ axis: string; value: string }> = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!.trim();
-    const sameLine = line.match(CART_VARIANT_LINE_RE);
-    if (sameLine?.[1]?.trim()) {
-      labeledValues.push(sameLine[1].trim());
+    const sameLine = line.match(CART_VARIANT_LINE_RE) ?? line.match(CART_VARIANT_SPACE_LINE_RE);
+    if (sameLine?.[1] && sameLine[2]?.trim()) {
+      labeledEntries.push({ axis: normalizeAxis(sameLine[1]), value: sameLine[2].trim() });
       continue;
     }
-    if (CART_VARIANT_HEADER_RE.test(line)) {
+    const header = line.match(CART_VARIANT_HEADER_RE);
+    if (header?.[1]) {
       const next = lines[i + 1]?.trim();
       if (next && next.length <= 60 && !/^(subtotal|shipping|tax|total|order\s+total|[$€£¥])/i.test(next)) {
-        labeledValues.push(next);
+        labeledEntries.push({ axis: normalizeAxis(header[1]), value: next });
       }
     }
   }
-  if (labeledValues.length > 0) {
-    return labeledValues.some(matchesExpected)
+  const relevantEntries = labeledEntries.filter(
+    (entry) =>
+      !selectedAxis ||
+      entry.axis === "variant" ||
+      entry.axis === "option" ||
+      entry.axis === selectedAxis ||
+      siblingLabels.some((sib) => sib.trim().length > 0 && matchesVariantOptionLabel(entry.value, sib, "standalone")),
+  );
+  if (relevantEntries.length > 0) {
+    return relevantEntries.some((e) => matchesExpected(e.value))
       ? { ok: true, confirmed: true }
-      : { ok: false, observed: labeledValues.join(", ") };
+      : { ok: false, observed: relevantEntries.map((e) => e.value).join(", ") };
   }
 
   // 2. Inline delimiter / standalone checks using sibling options from the same option group
-  //    (handles "Mug - Small", "Mug / Small", "Mug (Small)", or standalone line "Small").
+  //    (handles "Mug - Small", "Small / Matte Black", "Mug (Small)", or standalone line "Small").
   const isMentionedInVariantSlot = (line: string, candidate: string): boolean => {
     const trimmedLine = line.trim();
     if (!trimmedLine || trimmedLine.length > 100) return false;
     if (matchesVariantOptionLabel(trimmedLine, candidate, "exact")) return true;
+    if (!/[-–—/|,(]|:/.test(trimmedLine)) return false;
     const escaped = escapeRegex(candidate.trim());
-    const delimited = new RegExp(`(?:[-–—/|,(]|:)\\s*${escaped}(?=\\s*(?:[),/|-]|$))`, "i");
+    const delimited = new RegExp(`(?:^|[-–—/|,(]|:)\\s*${escaped}(?=\\s*(?:[),/|\\-–—]|$))`, "i");
     return delimited.test(trimmedLine) && matchesVariantOptionLabel(trimmedLine, candidate, "standalone");
   };
 
