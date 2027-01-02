@@ -10,6 +10,13 @@ Trolley is built by a human tech lead orchestrating a focused team of AI agents 
 4. **Never weaken invariants to make CI green:** Agents must never loosen assertions, widen timeouts blindly, skip failing tests, or bypass the payment gate.
 5. **Card secrecy is unconditional:** Raw PAN, CVC, or expiry values must never appear in LLM prompts, tool outputs, error messages, logs, traces, or screenshots.
 
+## Before Opening a PR
+
+1. Before saying "done", try to break it: run it twice at once, cut the connection, use a real store.
+2. Test on real Postgres, not only in memory.
+3. Write in the PR what you didn't test.
+4. One bug per PR.
+
 ## Agent Team Roles
 
 | Role | Responsibility | Human Gate |
