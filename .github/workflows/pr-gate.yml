@@ -14,10 +14,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Run deterministic PR diff & invariant precheck
+      - name: Run base-branch PR diff & invariant precheck (tamper-resistant)
         env:
           ALLOW_LARGE_PR: ${{ contains(github.event.pull_request.labels.*.name, 'large-pr-approved') && '1' || '0' }}
-        run: node scripts/precheck.mjs --diff origin/${{ github.base_ref }}
+          ALLOW_TEST_DELETION: ${{ contains(github.event.pull_request.labels.*.name, 'allow-test-deletion') && '1' || '0' }}
+        run: |
+          git show origin/${{ github.base_ref }}:scripts/precheck.mjs > /tmp/base-precheck.mjs
+          node /tmp/base-precheck.mjs --diff origin/${{ github.base_ref }}
       - name: Verify PR description includes Summary, Verification, and Known Limits
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
