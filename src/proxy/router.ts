@@ -18,6 +18,7 @@ export interface ProxyPoolConfig {
 
 export interface PlaywrightProxySettings {
   readonly server: string;
+  readonly bypass?: string;
   readonly username?: string;
   readonly password?: string;
 }

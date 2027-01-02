@@ -15,6 +15,7 @@ export * from "./agents/mastra-workflow.js";
 export * from "./agents/sdk-explorer.js";
 export * from "./browser/ax-snapshot.js";
 export * from "./browser/challenge.js";
+export * from "./browser/egress-proxy.js";
 export * from "./browser/net-guard.js";
 export * from "./browser/recipe-cache.js";
 export * from "./browser/stores.js";

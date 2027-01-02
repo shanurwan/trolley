@@ -26,6 +26,9 @@ PRIVATE_BLOCKLIST.addSubnet("240.0.0.0", 4, "ipv4");        // Reserved / broadc
 // IPv6 non-public ranges
 PRIVATE_BLOCKLIST.addAddress("::", "ipv6");                 // Unspecified
 PRIVATE_BLOCKLIST.addAddress("::1", "ipv6");                // Loopback
+PRIVATE_BLOCKLIST.addSubnet("64:ff9b::", 96, "ipv6");       // RFC 6052 Well-Known NAT64 prefix
+PRIVATE_BLOCKLIST.addSubnet("64:ff9b:1::", 48, "ipv6");     // RFC 8215 Local-Use NAT64 prefix
+PRIVATE_BLOCKLIST.addSubnet("100::", 64, "ipv6");           // RFC 6666 Discard-Only prefix
 PRIVATE_BLOCKLIST.addSubnet("fc00::", 7, "ipv6");           // Unique local (fc00::/7, fd00::1)
 PRIVATE_BLOCKLIST.addSubnet("fe80::", 10, "ipv6");          // Link-local
 PRIVATE_BLOCKLIST.addSubnet("ff00::", 8, "ipv6");           // Multicast
@@ -104,14 +107,84 @@ export function assertSafeProductUrl(rawUrl: string, allowPrivateNetwork: boolea
 }
 
 /**
+ * Resolves a hostname and verifies EVERY returned A/AAAA address is non-private.
+ * Returns the first validated IP address so callers can connect directly without DNS rebinding.
+ */
+export async function resolveSafeConnectIp(
+  rawHost: string,
+  port: number,
+  protocol: "http:" | "https:",
+  allowedTestOrigins?: ReadonlySet<string>,
+): Promise<string> {
+  const cleanHost = stripBrackets(rawHost.trim().toLowerCase()).replace(/\.+$/, "");
+  if (!cleanHost) {
+    throw new Error("Empty target host.");
+  }
+
+  if (allowedTestOrigins) {
+    const defaultPort = protocol === "https:" ? 443 : 80;
+    const origin =
+      port === defaultPort ? `${protocol}//${rawHost.toLowerCase()}` : `${protocol}//${rawHost.toLowerCase()}:${port}`;
+    if (allowedTestOrigins.has(origin)) {
+      if (isIP(cleanHost) !== 0) return cleanHost;
+      const records = await lookup(cleanHost, { all: true, verbatim: true });
+      if (!records[0]) throw new Error(`DNS lookup returned no addresses for '${cleanHost}'.`);
+      return records[0].address;
+    }
+  }
+
+  if (
+    cleanHost === "localhost" ||
+    cleanHost.endsWith(".localhost") ||
+    cleanHost.endsWith(".local") ||
+    cleanHost.endsWith(".internal")
+  ) {
+    throw new Error(`Refusing private/loopback hostname '${rawHost}'.`);
+  }
+
+  if (isIP(cleanHost) !== 0) {
+    if (isBlockedIp(cleanHost)) {
+      throw new Error(`Refusing private/internal IP '${rawHost}'.`);
+    }
+    return cleanHost;
+  }
+
+  const addresses = await lookup(cleanHost, { all: true, verbatim: true });
+  if (addresses.length === 0) {
+    throw new Error(`DNS lookup returned no addresses for '${cleanHost}'.`);
+  }
+  for (const rec of addresses) {
+    if (isBlockedIp(rec.address)) {
+      throw new Error(`Refusing '${rawHost}': resolved to private/internal IP '${rec.address}'.`);
+    }
+  }
+  return addresses[0]!.address;
+}
+
+/**
  * Full async SSRF guard: runs synchronous checks AND resolves all DNS A/AAAA records
- * to ensure no hostname or redirect resolves to a private/loopback/CGNAT/metadata IP.
+ * to ensure no hostname or redirect resolves to a private/loopback/CGNAT/NAT64/metadata IP.
  */
 export async function assertSafeUrlWithDns(
   rawUrl: string,
   allowPrivateNetwork: boolean,
   verifiedHostCache?: Set<string>,
+  allowedTestOrigins?: ReadonlySet<string>,
 ): Promise<URL> {
+  if (allowedTestOrigins) {
+    try {
+      const candidate = new URL(rawUrl);
+      if (
+        (candidate.protocol === "http:" || candidate.protocol === "https:") &&
+        allowedTestOrigins.has(candidate.origin)
+      ) {
+        return candidate;
+      }
+    } catch {
+      // Fall through to standard error handling.
+    }
+  }
+
   const parsed = assertSafeProductUrl(rawUrl, allowPrivateNetwork);
   if (allowPrivateNetwork) {
     return parsed;
