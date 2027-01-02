@@ -161,3 +161,22 @@ test("blocks currency or quantity drift against approval", () => {
   assert.equal(report.passed, false);
   assert.ok(report.blockedBy.some((f) => f.guardId === "item-quantity" && f.failureCode === "geo_mismatch"));
 });
+
+test("warns shopper via variant-confirmation guard when variantConfirmed is false", () => {
+  const base = makeCleanBasket();
+  const unconfirmed = {
+    ...base,
+    items: [{ ...base.items[0]!, variant: "Large", variantConfirmed: false }],
+  };
+  const warnReport = runGuards({ basket: unconfirmed, maxTotalCents: cents(5400) });
+  assert.equal(warnReport.passed, true);
+  assert.ok(warnReport.warnings.some((f) => f.guardId === "variant-confirmation"));
+
+  const confirmed = {
+    ...base,
+    items: [{ ...base.items[0]!, variant: "Large", variantConfirmed: true }],
+  };
+  const okReport = runGuards({ basket: confirmed, maxTotalCents: cents(5400) });
+  assert.equal(okReport.passed, true);
+  assert.equal(okReport.warnings.filter((f) => f.guardId === "variant-confirmation").length, 0);
+});

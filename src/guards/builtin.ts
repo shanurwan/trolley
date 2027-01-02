@@ -315,10 +315,38 @@ export const landedCheckoutGuard: CheckoutGuard = {
   },
 };
 
+/**
+ * Guard 6: Warns shoppers when a requested variant was selected on the product page
+ * but the store's cart/checkout DOM omitted it (variantConfirmed === false).
+ */
+export const variantConfirmationGuard: CheckoutGuard = {
+  id: "variant-confirmation",
+  description: "Warns when cart/checkout did not display the selected variant for verification.",
+  check({ basket }) {
+    const unconfirmed = basket.items.filter((i) => i.variant && i.variantConfirmed === false);
+    if (unconfirmed.length > 0) {
+      const summary = unconfirmed.map((i) => `"${i.variant}" on "${i.title}"`).join(", ");
+      return {
+        guardId: "variant-confirmation",
+        verdict: "warn",
+        reason: `Selected variant was not confirmed in cart/checkout text (${summary}). Verify option before paying.`,
+        evidence: { unconfirmed: unconfirmed.map((i) => ({ title: i.title, variant: i.variant })) },
+      };
+    }
+
+    return {
+      guardId: "variant-confirmation",
+      verdict: "pass",
+      reason: "No unconfirmed item variants detected.",
+    };
+  },
+};
+
 export const BUILTIN_GUARDS: readonly CheckoutGuard[] = [
   priceCapGuard,
   subscriptionTrapGuard,
   scamTrustGuard,
   itemQuantityGuard,
   landedCheckoutGuard,
+  variantConfirmationGuard,
 ];
